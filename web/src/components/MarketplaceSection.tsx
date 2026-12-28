@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Download, Heart, LogOut, Pencil, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import { ChevronDown, Download, Heart, LogOut, Pencil, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { COPY, type Lang } from '../i18n/translations';
 import type { WasmPetEngine } from '../engine/wasmEngine';
 import type { MarketplacePet } from '../types/pet';
@@ -93,16 +93,19 @@ export function MarketplaceSection({
         </div>
 
         <div className="flex max-w-full flex-wrap items-center gap-2.5">
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as 'popular' | 'newest' | 'downloads')}
-            aria-label="Sort"
-            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 type-sm font-medium text-[var(--text-primary)] outline-none transition-colors duration-150 focus:border-[var(--accent)]"
-          >
-            <option value="popular">{t.sortPopular}</option>
-            <option value="newest">{t.sortNewest}</option>
-            <option value="downloads">{t.sortDownloads}</option>
-          </select>
+          <div className="relative">
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'popular' | 'newest' | 'downloads')}
+              aria-label="Sort"
+              className="cursor-pointer appearance-none rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-2 pl-3 pr-8 type-sm font-medium text-[var(--text-primary)] outline-none transition-colors duration-150 hover:border-[var(--border-strong)] focus:border-[var(--accent)]"
+            >
+              <option value="popular">{t.sortPopular}</option>
+              <option value="newest">{t.sortNewest}</option>
+              <option value="downloads">{t.sortDownloads}</option>
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-secondary)]" />
+          </div>
         </div>
       </div>
 

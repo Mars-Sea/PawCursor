@@ -98,6 +98,17 @@ export class WasmPetEngine {
         if (!res.ok) {
           throw new Error(`Failed to fetch WASM engine (${res.status})`);
         }
+        if (typeof WebAssembly.instantiateStreaming === 'function') {
+          const fallback = res.clone();
+          try {
+            const { instance } = await WebAssembly.instantiateStreaming(res, {});
+            return new WasmPetEngine(instance.exports as WasmExports);
+          } catch {
+            const bytes = await fallback.arrayBuffer();
+            const { instance } = await WebAssembly.instantiate(bytes, {});
+            return new WasmPetEngine(instance.exports as WasmExports);
+          }
+        }
         const bytes = await res.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes, {});
         return new WasmPetEngine(instance.exports as WasmExports);

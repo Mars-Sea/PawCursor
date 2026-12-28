@@ -1,5 +1,20 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  src: url('./fonts/plus-jakarta-sans.woff2') format('woff2');
+  font-weight: 200 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'PawCursor Han';
+  src: url('./fonts/pawcursor-han.woff2') format('woff2');
+  font-weight: 250 900;
+  font-display: swap;
+  unicode-range: U+00B7, U+2014, U+2018-201D, U+2026, U+3000-9FFF, U+FF00-FFEF;
+}
+
 :root {
   --bg-page: #f6f8fa;
   --bg-surface: #ffffff;
@@ -27,7 +42,7 @@
     scroll-behavior: smooth;
     background-color: var(--bg-page);
     color: var(--text-primary);
-    font-family: 'Plus Jakarta Sans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: 'Plus Jakarta Sans', 'PawCursor Han', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }

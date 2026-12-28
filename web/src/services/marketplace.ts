@@ -75,7 +75,7 @@ export async function fetchMarketplacePets(): Promise<MarketplaceLoadResult> {
   let officialStats: Record<string, { likes: number; downloads: number }> = {};
 
   try {
-    const res = await fetch('/api/pets?limit=100');
+    const res = await fetch('/api/pets?limit=100', { signal: AbortSignal.timeout(15000) });
     if (res.ok) {
       const data = (await res.json()) as {
         cloud?: boolean;
@@ -276,6 +276,7 @@ export async function fetchAdminSession(): Promise<AdminSessionStatus> {
     const res = await fetch('/api/admin/session', {
       method: 'GET',
       credentials: 'same-origin',
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
       return { configured: false, authenticated: false, apiAvailable: false };

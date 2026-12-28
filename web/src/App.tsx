@@ -62,6 +62,8 @@ export function App() {
   const [engineError, setEngineError] = useState<string | null>(null);
 
   const [pets, setPets] = useState<MarketplacePet[]>(SEED_PETS);
+  const marketLoad = useRef<ReturnType<typeof fetchMarketplacePets> | null>(null);
+  const [marketReady, setMarketReady] = useState(false);
   const [cloudEnabled, setCloudEnabled] = useState(false);
   const [adminConfigured, setAdminConfigured] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -122,33 +124,42 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    const marketRequest = fetchMarketplacePets();
+    marketLoad.current = marketRequest;
+    void marketRequest.then((market) => {
+      if (cancelled) return;
+      // Keep shared pets and drafts added while the catalog was in flight.
+      setPets((current) => [
+        ...current.filter((pet) => !market.pets.some((item) => item.id === pet.id)),
+        ...market.pets,
+      ]);
+      setCloudEnabled(market.cloudEnabled);
+      setMarketReady(true);
+    });
+
+    void Promise.all([marketRequest, fetchAdminSession()]).then(([, adminSession]) => {
+      if (cancelled) return;
+      setAdminConfigured(adminSession.configured);
+      setIsAdmin(adminSession.authenticated);
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('admin') === '1') {
+        setActiveTab('market');
+        if (!adminSession.authenticated) {
+          setAdminModalOpen(true);
+        }
+        params.delete('admin');
+        const nextSearch = params.toString();
+        const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+        window.history.replaceState(null, '', nextUrl);
+      }
+    });
+
     (async () => {
       try {
-        const [eng, market, adminSession] = await Promise.all([
-          WasmPetEngine.load(),
-          fetchMarketplacePets(),
-          fetchAdminSession(),
-        ]);
+        const eng = await WasmPetEngine.load();
         if (cancelled) return;
-
-        setAdminConfigured(adminSession.configured);
-        setIsAdmin(adminSession.authenticated);
-
-        const params = new URLSearchParams(window.location.search);
-        if (params.get('admin') === '1') {
-          setActiveTab('market');
-          if (!adminSession.authenticated) {
-            setAdminModalOpen(true);
-          }
-          params.delete('admin');
-          const nextSearch = params.toString();
-          const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
-          window.history.replaceState(null, '', nextUrl);
-        }
-
-        let list = market.pets;
-        let initialPet = list.find((p) => p.id === 'orange') || list[0];
-
+        let initialPet = SEED_PETS.find((p) => p.id === 'orange') || SEED_PETS[0];
         const shared = decodeTomlShareHash(window.location.hash);
         if (shared) {
           const check = eng.validateToml(shared.id, shared.toml, false);
@@ -169,13 +180,11 @@ export function App() {
               downloads: 0,
               createdAt: new Date().toISOString(),
             };
-            list = [sharedPet, ...list];
+            setPets((current) => [sharedPet, ...current]);
             initialPet = sharedPet;
           }
         }
 
-        setPets(list);
-        setCloudEnabled(market.cloudEnabled);
         setEngine(eng);
 
         if (initialPet) {
@@ -220,7 +229,7 @@ export function App() {
 
   const handleToggleLike = useCallback(
     async (pet: MarketplacePet) => {
-      const { liked, likes } = await togglePetLike(pet, cloudEnabled);
+      const { liked, likes } = await togglePetLike(pet, (await marketLoad.current)?.cloudEnabled ?? false);
       setLikedIds((prev) => {
         const next = new Set(prev);
         if (liked) next.add(pet.id);
@@ -229,20 +238,20 @@ export function App() {
       });
       setPets((prev) => prev.map((p) => (p.id === pet.id ? { ...p, likes } : p)));
     },
-    [cloudEnabled],
+    [],
   );
 
   const handleDownloadPet = useCallback(
     async (pet: MarketplacePet) => {
       try {
-        const downloads = await downloadPetPack(pet, cloudEnabled);
+        const downloads = await downloadPetPack(pet, (await marketLoad.current)?.cloudEnabled ?? false);
         setPets((prev) => prev.map((p) => (p.id === pet.id ? { ...p, downloads } : p)));
         showToast(`${pet.slug}-pawcursor-pet.zip`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Download failed');
       }
     },
-    [cloudEnabled, showToast],
+    [showToast],
   );
 
   const handlePublished = useCallback(
@@ -403,9 +412,10 @@ export function App() {
           <div className="flex shrink-0 items-center gap-1.5 type-sm sm:gap-2">
             <button
               type="button"
+              disabled={!marketReady}
               onClick={() => setPublishOpen(true)}
               aria-label={t.nav.share}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)] sm:px-3.5"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--border-hairline)] disabled:hover:text-[var(--text-primary)] sm:px-3.5"
             >
               <Plus className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{t.nav.share}</span>
