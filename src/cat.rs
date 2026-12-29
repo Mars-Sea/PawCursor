@@ -518,6 +518,9 @@ impl Cat {
     /// Sets the user-configurable cursor follow speed multiplier in percent (`40..=200`).
     pub fn set_follow_speed(&mut self, percent: u32) {
         self.follow_speed = (f32::from(percent.clamp(40, 200) as u16) / 100.0).clamp(0.4, 2.0);
+        if self.follow_speed < 0.999 {
+            self.dash = 0.0;
+        }
     }
 
     /// Whether the pet is currently performing a stationary long action or chasing the yarn ball.
@@ -740,11 +743,20 @@ impl Cat {
     /// Takes the cat to a display of another scale, or changes its size: every
     /// place on screen is multiplied by `ratio`, while its own shape stays.
     pub fn rescale(&mut self, ratio: f32) {
-        let moved = (self.pointer * ratio + (self.at - self.pointer)) - self.at;
+        let near_pointer = self.nest == NestMode::Active
+            && !self.catch_up
+            && !self.is_busy_away()
+            && to_screen(self.at - self.pointer, 0.0).length() <= self.manner.motion.follow_distance + 24.0;
+        let next_at = if near_pointer {
+            self.pointer * ratio + (self.at - self.pointer)
+        } else {
+            self.at * ratio
+        };
+        let moved = next_at - self.at;
         self.pointer *= ratio;
         self.rest_at *= ratio;
         self.pressed_at *= ratio;
-        self.at += moved;
+        self.at = next_at;
         match &mut self.nest {
             NestMode::GoingToNest(pos) | NestMode::InNest(pos) => *pos *= ratio,
             NestMode::Active => {}
@@ -990,7 +1002,7 @@ impl Cat {
         } else if was_chasing {
             self.start_catch_up();
         }
-        if self.catch_up || (self.stays() && !matches!(self.act, Some((Act::Stretch, _)))) {
+        if self.catch_up || self.trailing_pointer() || (self.stays() && !matches!(self.act, Some((Act::Stretch, _)))) {
             self.still = 0.0;
             self.rest_at = self.pointer;
         }
@@ -1265,7 +1277,8 @@ impl Cat {
         // Walk & run/fly/hop with speed-driven stride stretch (1.3x..1.55x) and hysteresis.
         let moving = self.moving();
         if moving > 0.001 {
-            let eff_speed = self.speed.max(self.pace * 0.65);
+            let capped_pace = self.slow_screen_cap(0.0).map_or(self.pace, |cap| self.pace.min(cap));
+            let eff_speed = self.speed.max(capped_pace * 0.65);
             let walk_stretch = mix(0.84, 1.55, smooth(25.0, 260.0, eff_speed));
             let run_stretch = mix(1.00, 1.42, smooth(160.0, 720.0, eff_speed));
             let (walk_pose, run_pose) = match self.manner.habits.gait {
@@ -1935,9 +1948,11 @@ impl Cat {
         let lo = mix(HZ_MIN[0], HZ_MIN[1], self.run_blend);
         let hi = mix(HZ_MAX[0], HZ_MAX[1], self.run_blend);
         // Couple animation speed directly to both cat speed and pointer velocity
-        // so fast sweeps & drags visibly accelerate the legs right away.
-        let drive = self.speed.max(self.pace * 0.72);
-        let boost = 1.0 + 0.35 * smooth(240.0, 1100.0, self.pace);
+        // so fast sweeps & drags visibly accelerate the legs right away without
+        // overspinning legs under slower follow-speed caps.
+        let capped_pace = self.slow_screen_cap(0.0).map_or(self.pace, |cap| self.pace.min(cap));
+        let drive = self.speed.max(capped_pace * 0.72);
+        let boost = 1.0 + 0.35 * smooth(240.0, 1100.0, capped_pace);
         ((drive / step) * boost).clamp(lo, hi) * self.manner.motion.stride_rate
     }
 
@@ -2331,6 +2346,45 @@ mod tests {
         cat.rescale(1.5);
         assert!((cat.at - cat.target()).distance(from) < 0.01);
         assert!(to_screen(cat.target(), 0.0).distance(vec2(900.0, 570.0)) < 0.01);
+    }
+
+    #[test]
+    fn rescaling_in_nest_or_waking_never_teleports_pet_toward_other_monitor_pointer() {
+        let nest = vec2(1200.0, 700.0);
+        let mut cat = Cat::new(vec2(400.0, 300.0));
+        cat.go_to_nest(nest);
+        run(&mut cat, at(400.0, 300.0), 2.5);
+        assert!(cat.is_settled_in_nest());
+
+        // Move pointer far away (e.g. onto a second monitor with a different DPI scale).
+        let other_monitor_ptr = vec2(2600.0, 200.0);
+        run(&mut cat, at(other_monitor_ptr.x, other_monitor_ptr.y), 0.1);
+        let before_desktop = cat.screen() * 1.5;
+
+        // Rescale unit from 1.5 -> 1.0 (ratio = 1.5): pet must stay pinned at the exact same desktop spot.
+        cat.rescale(1.5);
+        let after_desktop = cat.screen() * 1.0;
+        assert!(
+            before_desktop.distance(after_desktop) < 0.5,
+            "sleeping pet teleported on rescale: before={before_desktop:?} after={after_desktop:?}"
+        );
+
+        // Rescale back 1.0 -> 1.5 (ratio = 1/1.5): still pinned inside the nest.
+        cat.rescale(1.0 / 1.5);
+        let roundtrip_desktop = cat.screen() * 1.5;
+        assert!(
+            before_desktop.distance(roundtrip_desktop) < 0.5,
+            "sleeping pet drifted on reverse rescale: before={before_desktop:?} after={roundtrip_desktop:?}"
+        );
+
+        // Waking up while pointer is on another DPI display must also start running from the nest, not teleport.
+        cat.wake_from_nest();
+        cat.rescale(1.5);
+        let wake_desktop = cat.screen() * 1.0;
+        assert!(
+            before_desktop.distance(wake_desktop) < 1.0,
+            "waking pet teleported on rescale: before={before_desktop:?} after={wake_desktop:?}"
+        );
     }
 
     #[test]

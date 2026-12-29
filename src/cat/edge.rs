@@ -501,11 +501,14 @@ impl Cat {
         };
 
         // Match the user's configured follow speed so screen edges never feel
-        // sluggish compared to open-desktop tracking.
+        // sluggish compared to open-desktop tracking (and slower presets stay relaxed).
         let s = self.follow_speed;
         let diff = target_screen - cur;
-        let max_speed = 1150.0_f32.max((self.pace * 1.15).min(2400.0)) * s;
-        let step = (diff * (1.0 - (-24.0 * s * dt).exp())).clamp_length_max(max_speed * dt);
+        let rate = 24.0 * self.follow_rate_scale();
+        let max_speed = self
+            .slow_screen_cap(diff.length())
+            .unwrap_or_else(|| 1150.0_f32.max((self.pace * 1.15).min(2400.0)) * s);
+        let step = (diff * (1.0 - (-rate * dt).exp())).clamp_length_max(max_speed * dt);
         let next_screen = cur + step;
         self.at = to_ground(next_screen);
 

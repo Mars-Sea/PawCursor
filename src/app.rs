@@ -923,10 +923,17 @@ impl App {
 
         let prev_pointer = scene.pointer;
         if let Some(pointer) = pointer {
-            scene.scale = platform::scale_at(pointer);
             scene.pointer = pointer;
         }
         let pointer_moved = scene.pointer != prev_pointer;
+        let pointer_scale = platform::scale_at(scene.pointer);
+        // While resting in its cat bed, keep scale anchored to the bed's monitor so
+        // crossing mixed-DPI displays with the mouse never resizes or shifts the sleeping pet.
+        scene.scale = if scene.cat.is_resting_in_nest() {
+            platform::scale_at(scene.nest_screen)
+        } else {
+            pointer_scale
+        };
         let unit = scene.scale * size;
         if unit != scene.unit {
             scene.cat.rescale((scene.unit / unit) as f32);
@@ -934,7 +941,7 @@ impl App {
             if scene.cat.is_resting_in_nest() {
                 let (pos, size) = rect_for_point(&scene.monitors, &scene.cat_stage.window, scene.nest_screen);
                 scene.nest_screen = clamp_nest_to_rect(scene.nest_screen, pos, size, scene.unit, scene.scale);
-                scene.cat.set_nest_screen((scene.nest_screen / scene.unit).as_vec2());
+                scene.cat.drag_nest_screen((scene.nest_screen / scene.unit).as_vec2());
                 scene.nest_drawn = None;
             }
         }
@@ -955,7 +962,7 @@ impl App {
             None
         } else {
             scene.shakes.detect(
-                scene.pointer / scene.scale,
+                scene.pointer / pointer_scale,
                 (now - self.started).as_secs_f64(),
                 self.settings.swipe_to_nest,
             )

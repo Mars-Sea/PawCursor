@@ -599,24 +599,72 @@ fn follow_speed_scales_center_and_edge_tracking_and_busy_away_tracks_stationary_
     };
     let dt = 1.0 / 60.0;
 
-    // 1. Center tracking: slower preset lags behind standard preset on a brisk sweep.
-    let mut slow = Cat::new(Vec2::new(200.0, 300.0));
-    slow.set_follow_speed(60);
-    let mut fast = Cat::new(Vec2::new(200.0, 300.0));
-    fast.set_follow_speed(160);
-    for step in 1..=10 {
-        let p = Vec2::new(200.0 + step as f32 * 45.0, 300.0);
-        slow.update(dt, Input::at(p));
-        fast.update(dt, Input::at(p));
+    // 1. Center tracking: slower presets visibly trail without rubber-band teleporting,
+    //    while faster presets tighten noticeably over 100%.
+    let mut presets: Vec<(u32, Cat)> = [60, 80, 100, 130, 160]
+        .into_iter()
+        .map(|p| {
+            let mut c = Cat::new(Vec2::new(100.0, 300.0));
+            c.set_follow_speed(p);
+            (p, c)
+        })
+        .collect();
+    // Sweep 540 cat units right in 0.3s (1800 units/s).
+    let end_p = Vec2::new(640.0, 300.0);
+    for step in 1..=18 {
+        let p = Vec2::new(100.0 + step as f32 * 30.0, 300.0);
+        for (_, cat) in &mut presets {
+            cat.update(dt, Input::at(p));
+        }
     }
+    let x_of = |pct: u32| presets.iter().find(|(p, _)| *p == pct).unwrap().1.screen().x;
+    let gap_of = |pct: u32| end_p.x - x_of(pct);
+    // 60% must trail far behind (> 300 units), not stay rubber-banded within ~100 units.
+    assert!(gap_of(60) > 350.0, "60% should visibly trail far behind on a sweep, gap={}", gap_of(60));
     assert!(
-        fast.screen().x > slow.screen().x + 25.0,
-        "160% speed ({}) should stay noticeably closer than 60% speed ({})",
-        fast.screen().x,
-        slow.screen().x
+        gap_of(80) > 180.0 && gap_of(80) < gap_of(60) - 60.0,
+        "80% ({}) should trail noticeably between 60% ({}) and 100% ({})",
+        gap_of(80),
+        gap_of(60),
+        gap_of(100)
+    );
+    assert!(gap_of(100) < 53.0, "100% should remain snappy, gap={}", gap_of(100));
+    assert!(
+        gap_of(160) < gap_of(100) - 5.0,
+        "160% ({}) should stay tighter than 100% ({})",
+        gap_of(160),
+        gap_of(100)
     );
 
-    // 2. Edge tracking: climbing speed along a wall scales with follow_speed and keeps up briskly.
+    // After pointer stops, 60% keeps walking smoothly (never freezes/sits mid-way) and arrives cleanly.
+    let slow = &mut presets[0].1;
+    let mut prev = slow.screen();
+    let mut max_step = 0.0_f32;
+    for frame in 0..180 {
+        slow.update(dt, Input::at(end_p));
+        let now = slow.screen();
+        max_step = max_step.max(now.distance(prev));
+        if end_p.distance(now) > 80.0 {
+            assert!(!slow.is_repositioning(), "60% froze into repositioning while still trailing at frame {frame}");
+            assert!(slow.sit < 0.01, "60% started sitting mid-walk at frame {frame}");
+        }
+        prev = now;
+    }
+    assert!(max_step < 10.0, "60% should never teleport/snap: max_step={max_step}");
+    assert!(end_p.distance(slow.screen()) < 48.0, "60% should finish catching up cleanly: {:?}", slow.screen());
+
+    // 2. Sudden large pointer jump at 60% walks smoothly instead of dashing/snapping in 1 frame.
+    let mut jump_slow = Cat::new(Vec2::new(100.0, 300.0));
+    jump_slow.set_follow_speed(60);
+    let jump_target = Vec2::new(800.0, 300.0);
+    jump_slow.update(dt, Input::at(jump_target));
+    assert!(
+        jump_target.x - jump_slow.screen().x > 650.0,
+        "60% must not snap on a sudden jump, x={}",
+        jump_slow.screen().x
+    );
+
+    // 3. Edge tracking: climbing speed along a wall scales noticeably with follow_speed.
     let bounds = ScreenBounds::all_edges(Vec2::ZERO, Vec2::new(1000.0, 700.0));
     let mut edge_slow = Cat::new(Vec2::new(980.0, 500.0));
     edge_slow.set_screen_bounds(bounds);
@@ -624,25 +672,25 @@ fn follow_speed_scales_center_and_edge_tracking_and_busy_away_tracks_stationary_
     let mut edge_fast = Cat::new(Vec2::new(980.0, 500.0));
     edge_fast.set_screen_bounds(bounds);
     edge_fast.set_follow_speed(160);
-    for _ in 0..20 {
+    for _ in 0..40 {
         edge_slow.update(dt, Input::at(Vec2::new(995.0, 500.0)));
         edge_fast.update(dt, Input::at(Vec2::new(995.0, 500.0)));
     }
     assert_eq!(edge_slow.surface_edge(), SurfaceEdge::RightWall);
     assert_eq!(edge_fast.surface_edge(), SurfaceEdge::RightWall);
-    for step in 1..=10 {
-        let p = Vec2::new(995.0, 500.0 - step as f32 * 30.0);
+    for step in 1..=15 {
+        let p = Vec2::new(995.0, 500.0 - step as f32 * 28.0);
         edge_slow.update(dt, Input::at(p));
         edge_fast.update(dt, Input::at(p));
     }
     assert!(
-        edge_fast.screen().y < edge_slow.screen().y - 15.0,
-        "160% edge climb (y={}) should track closer than 60% (y={})",
+        edge_fast.screen().y < edge_slow.screen().y - 120.0,
+        "160% edge climb (y={}) should track dramatically closer than 60% (y={})",
         edge_fast.screen().y,
         edge_slow.screen().y
     );
 
-    // 3. Stationary long actions report `is_busy_away()` while active so right-click menu shrink ignores them.
+    // 4. Stationary long actions report `is_busy_away()` while active so right-click menu shrink ignores them.
     let mut cat = Cat::new(Vec2::new(300.0, 300.0));
     assert!(!cat.is_busy_away());
     cat.update(dt, Input { pointer: Vec2::new(300.0, 300.0), shake: Some(Shake::Hard), ..Default::default() });
