@@ -33,6 +33,7 @@ import { PetStickerPreview } from './PetStickerPreview';
 
 interface Props {
   lang: Lang;
+  appVersion: string;
   downloadChannel: DownloadChannel;
   mirrorIndex: number;
   engine: WasmPetEngine | null;
@@ -64,6 +65,7 @@ function detectInitialPlatform(): PlatformTarget {
 
 export function PlaygroundSection({
   lang,
+  appVersion,
   downloadChannel,
   mirrorIndex,
   engine,
@@ -215,40 +217,64 @@ export function PlaygroundSection({
             <Download className="h-4 w-4" />
             <span>{primaryDownloadLabel}</span>
           </a>
-          {hasPlatformBinary && (
-            <div className="type-sm flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[var(--text-secondary)]">
-              <span>{downloadChannel === 'mirror' ? t.viaMirror : t.viaDirect}</span>
-              <span aria-hidden="true">·</span>
-              <a
-                href={downloadChannel === 'mirror' ? directDownloadUrl : mirrorDownloadUrl}
-                className="font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--accent)]"
-              >
-                {downloadChannel === 'mirror' ? t.altDirectLink : t.altMirrorLink}
-              </a>
-              {linuxDebDirectUrl && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <a
-                    href={resolveDownloadUrl(linuxDebDirectUrl, downloadChannel, mirrorIndex)}
-                    className="font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--accent)]"
-                  >
-                    {t.altDebLink}
-                  </a>
-                </>
-              )}
-              {downloadChannel === 'mirror' && backupMirrorUrl && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <a
-                    href={backupMirrorUrl}
-                    className="font-medium text-[var(--text-secondary)] underline decoration-[var(--border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--accent)]"
-                  >
-                    {t.backupMirrorLink}
-                  </a>
-                </>
-              )}
-            </div>
-          )}
+          <div className="type-sm flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[var(--text-secondary)]">
+            <a
+              href={RELEASES_URL}
+              target="_blank"
+              rel="noreferrer"
+              title={COPY[lang].nav.versionTitle}
+              className="font-semibold tabular-nums text-[var(--text-primary)] transition-colors duration-150 hover:text-[var(--accent)]"
+            >
+              {appVersion}
+            </a>
+            {hasPlatformBinary ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{downloadChannel === 'mirror' ? t.viaMirror : t.viaDirect}</span>
+                <span aria-hidden="true">·</span>
+                <a
+                  href={downloadChannel === 'mirror' ? directDownloadUrl : mirrorDownloadUrl}
+                  className="font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--accent)]"
+                >
+                  {downloadChannel === 'mirror' ? t.altDirectLink : t.altMirrorLink}
+                </a>
+                {linuxDebDirectUrl && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={resolveDownloadUrl(linuxDebDirectUrl, downloadChannel, mirrorIndex)}
+                      className="font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--accent)]"
+                    >
+                      {t.altDebLink}
+                    </a>
+                  </>
+                )}
+                {downloadChannel === 'mirror' && backupMirrorUrl && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={backupMirrorUrl}
+                      className="font-medium text-[var(--text-secondary)] underline decoration-[var(--border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--accent)]"
+                    >
+                      {t.backupMirrorLink}
+                    </a>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                <span aria-hidden="true">·</span>
+                <a
+                  href={RELEASES_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--accent)]"
+                >
+                  {COPY[lang].nav.releases}
+                </a>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

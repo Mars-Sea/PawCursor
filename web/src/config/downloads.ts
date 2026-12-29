@@ -2,7 +2,56 @@ export type DownloadChannel = 'mirror' | 'direct';
 
 export const REPO_URL = 'https://github.com/Mars-Sea/PawCursor';
 export const RELEASES_URL = `${REPO_URL}/releases/latest`;
+export const RELEASES_API_URL = 'https://api.github.com/repos/Mars-Sea/PawCursor/releases/latest';
 const DOWNLOAD_URL = `${RELEASES_URL}/download`;
+
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function normalizeVersionTag(raw: string | undefined): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!SEMVER_RE.test(trimmed)) return null;
+  return trimmed.startsWith('v') || trimmed.startsWith('V') ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+}
+
+function compareSemver(a: string, b: string): number {
+  const ma = a.match(SEMVER_RE);
+  const mb = b.match(SEMVER_RE);
+  if (!ma || !mb) return 0;
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(ma[i]) - Number(mb[i]);
+    if (diff !== 0) return diff;
+  }
+  if (!ma[4] && mb[4]) return 1;
+  if (ma[4] && !mb[4]) return -1;
+  return (ma[4] ?? '').localeCompare(mb[4] ?? '');
+}
+
+export const FALLBACK_APP_VERSION =
+  normalizeVersionTag(typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : undefined) ?? 'v0.3.1';
+
+export async function fetchLatestReleaseVersion(signal?: AbortSignal): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 5000);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const res = await fetch(RELEASES_API_URL, {
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { tag_name?: unknown };
+    if (typeof data.tag_name !== 'string') return null;
+    const remote = normalizeVersionTag(data.tag_name);
+    if (!remote) return null;
+    return compareSemver(remote, FALLBACK_APP_VERSION) >= 0 ? remote : FALLBACK_APP_VERSION;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
 
 export const MAC_ARM64_URL = `${DOWNLOAD_URL}/PawCursor-macos-arm64.dmg`;
 export const MAC_X64_URL = `${DOWNLOAD_URL}/PawCursor-macos-x86_64.dmg`;

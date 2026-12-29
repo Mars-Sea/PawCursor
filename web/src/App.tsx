@@ -8,6 +8,7 @@ import { PetOverlayCanvas, type OverlayController } from './components/PetOverla
 import { PetStickerPreview } from './components/PetStickerPreview';
 import { PlaygroundSection } from './components/PlaygroundSection';
 import {
+  FALLBACK_APP_VERSION,
   LINUX_ARM64_APPIMAGE_URL,
   LINUX_ARM64_DEB_URL,
   LINUX_X64_APPIMAGE_URL,
@@ -19,6 +20,7 @@ import {
   REPO_URL,
   WIN_ARM64_URL,
   WIN_X64_URL,
+  fetchLatestReleaseVersion,
   resolveDownloadUrl,
   type DownloadChannel,
 } from './config/downloads';
@@ -53,6 +55,7 @@ export function App() {
   });
   const [publishOpen, setPublishOpen] = useState(false);
   const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(FALLBACK_APP_VERSION);
   const [channelOverride, setChannelOverride] = useState<DownloadChannel | null>(null);
   const [mirrorIndex, setMirrorIndex] = useState(0);
   const downloadChannel: DownloadChannel = channelOverride ?? (lang === 'zh' ? 'mirror' : 'direct');
@@ -93,6 +96,14 @@ export function App() {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchLatestReleaseVersion(controller.signal).then((latest) => {
+      if (latest) setAppVersion(latest);
+    });
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -362,17 +373,28 @@ export function App() {
       {/* Ultra-Clean Top Bar (single-row on desktop, clean 2-row on mobile so tabs never wrap or clip) */}
       <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-2 gap-y-2 px-4 py-2.5 sm:h-16 sm:flex-nowrap sm:gap-3 sm:px-8 sm:py-0">
-          {/* Brand */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('play')}
-            className="flex shrink-0 items-center gap-2"
-          >
-            <PetStickerPreview engine={engine} pet={activePet} mode={0} sizePx={64} className="h-7 w-7 shrink-0" />
-            <span className="whitespace-nowrap text-base font-extrabold tracking-tight text-[var(--text-primary)] sm:text-lg">
-              PawCursor
-            </span>
-          </button>
+          {/* Brand + Version */}
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('play')}
+              className="flex shrink-0 items-center gap-2"
+            >
+              <PetStickerPreview engine={engine} pet={activePet} mode={0} sizePx={64} className="h-7 w-7 shrink-0" />
+              <span className="whitespace-nowrap text-base font-extrabold tracking-tight text-[var(--text-primary)] sm:text-lg">
+                PawCursor
+              </span>
+            </button>
+            <a
+              href={RELEASES_URL}
+              target="_blank"
+              rel="noreferrer"
+              title={t.nav.versionTitle}
+              className="inline-flex shrink-0 items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-semibold tabular-nums leading-none text-[var(--text-secondary)] transition-colors duration-150 hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            >
+              {appVersion}
+            </a>
+          </div>
 
           {/* Center Segmented View Switcher: Play | Marketplace (drops to clean full-width row on mobile) */}
           <div
@@ -544,9 +566,10 @@ export function App() {
                     target="_blank"
                     rel="noreferrer"
                     onClick={() => setDownloadMenuOpen(false)}
-                    className="block border-t border-[var(--border-hairline)] px-4 py-2 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                    className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] px-4 py-2 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                   >
-                    {t.nav.releases}
+                    <span>{t.nav.releases}</span>
+                    <span className="text-xs font-medium tabular-nums text-[var(--text-secondary)]">{appVersion}</span>
                   </a>
                 </div>
               )}
@@ -568,6 +591,7 @@ export function App() {
         {activeTab === 'play' ? (
           <PlaygroundSection
             lang={lang}
+            appVersion={appVersion}
             downloadChannel={downloadChannel}
             mirrorIndex={mirrorIndex}
             engine={engine}
