@@ -130,6 +130,13 @@ struct Stage {
 }
 
 impl Stage {
+    fn create(target: &ActiveEventLoop, renderer: &mut Renderer, title: &str, half: f32) -> Result<Self, Box<dyn Error>> {
+        let window = Self::window(target, title)?;
+        let surface = renderer.surface(window.clone().into())?;
+        let canvas = renderer.canvas(surface, 64)?;
+        Ok(Stage { window, canvas, half, shown: false, last_corner: None })
+    }
+
     fn window(target: &ActiveEventLoop, title: &str) -> Result<Arc<Window>, Box<dyn Error>> {
         let attributes = WindowAttributes::default()
             .with_title(title)
@@ -363,10 +370,10 @@ struct Scene {
     /// Transient giant overlay stage used only during the startup intro so `cat_stage`
     /// stays at 1.0x and never suffers a window-resize texture stretch flash on handoff.
     intro_stage: Option<Stage>,
-    /// Cozy bottom-right corner cat bed window (strictly below `cat_stage`).
-    nest_stage: Stage,
-    /// Standalone interactive toy ball window (moves freely across the desktop).
-    toy_stage: Stage,
+    /// Cozy bottom-right corner cat bed window (created lazily on first nest/trail draw).
+    nest_stage: Option<Stage>,
+    /// Standalone interactive toy ball window (created lazily when yarn ball spawns).
+    toy_stage: Option<Stage>,
     /// None where the point is the system's cursor.
     dot_stage: Option<Stage>,
     tray: Tray,
@@ -497,16 +504,6 @@ impl App {
         let surface = surface.ok_or("no surface")?;
         let canvas = renderer.canvas(surface, 64)?;
         let cat_stage = Stage { window: cat_window, canvas, half: HALF_SIZE, shown: false, last_corner: None };
-        let nest_window = Stage::window(target, "PawCursor Bed")?;
-        let nest_surface = renderer.surface(nest_window.clone().into())?;
-        let nest_canvas = renderer.canvas(nest_surface, 64)?;
-        let nest_stage =
-            Stage { window: nest_window, canvas: nest_canvas, half: NEST_HALF_SIZE, shown: false, last_corner: None };
-        let toy_window = Stage::window(target, "PawCursor Toy")?;
-        let toy_surface = renderer.surface(toy_window.clone().into())?;
-        let toy_canvas = renderer.canvas(toy_surface, 64)?;
-        let toy_stage =
-            Stage { window: toy_window, canvas: toy_canvas, half: TOY_HALF_SIZE, shown: false, last_corner: None };
         let dot_stage = if platform::POINT_IS_CURSOR {
             None
         } else {
@@ -555,8 +552,8 @@ impl App {
             renderer,
             cat_stage,
             intro_stage,
-            nest_stage,
-            toy_stage,
+            nest_stage: None,
+            toy_stage: None,
             dot_stage,
             tray,
             arrow: platform::Arrow::default(),
@@ -640,7 +637,7 @@ impl App {
     }
 
     /// Returns when to come back, or None to quit.
-    fn tick(&mut self) -> Option<Instant> {
+    fn tick(&mut self, target: &ActiveEventLoop) -> Option<Instant> {
         let now = Instant::now();
         if self.options.seconds.is_some_and(|s| (now - self.started).as_secs_f64() > s) {
             return None;
@@ -736,9 +733,13 @@ impl App {
             scene.cat_stage.show(false);
             scene.set_nest_interactive(false, false);
             scene.nest_drag = None;
-            scene.nest_stage.show(false);
+            if let Some(nest_stage) = &mut scene.nest_stage {
+                nest_stage.show(false);
+            }
             scene.nest_drawn = None;
-            scene.toy_stage.show(false);
+            if let Some(toy_stage) = &mut scene.toy_stage {
+                toy_stage.show(false);
+            }
             scene.toy_drawn = None;
             scene.over_menu = false;
             scene.menu_scale = 1.0;
@@ -761,16 +762,18 @@ impl App {
             if interrupted {
                 scene.intro = None;
                 scene.intro_stage = None;
-                if scene.nest_stage.shown {
+                if let Some(nest_stage) = &mut scene.nest_stage
+                    && nest_stage.shown
+                {
                     let empty = Figure::default();
-                    let _ = scene.nest_stage.draw(
+                    let _ = nest_stage.draw(
                         &scene.renderer,
                         &empty,
                         scene.nest_screen,
                         Vec2::splat(NEST_HALF_SIZE),
                         scene.unit,
                     );
-                    scene.nest_stage.show(false);
+                    nest_stage.show(false);
                 }
                 scene.nest_drawn = None;
                 scene.cat.finish_intro((scene.pointer / scene.unit).as_vec2());
@@ -793,49 +796,58 @@ impl App {
 
                 // Draw landing ripple + fading perspective paw prints strictly below the pet.
                 if let Some(trail) = &frame.trail {
-                    let anchor = Vec2::splat(NEST_HALF_SIZE);
-                    let pixels = platform::pixels(&scene.nest_stage.window);
-                    let exact = (frame.trail_center - anchor.as_dvec2() * frame.trail_unit) * pixels;
-                    scene.nest_stage.move_to(exact.floor() / pixels);
-                    let just_shown = !scene.nest_stage.shown;
-                    scene.nest_stage.show_at(true, true);
-                    if just_shown
-                        && let Some(stage) = &scene.intro_stage
-                        && stage.shown
-                    {
-                        platform::show_overlay(&stage.window, false);
+                    if scene.nest_stage.is_none() {
+                        scene.nest_stage = Stage::create(target, &mut scene.renderer, "PawCursor Bed", NEST_HALF_SIZE).ok();
                     }
-                    let trail_fig = Figure::intro_trail(trail);
-                    let _ = scene.nest_stage.draw(
-                        &scene.renderer,
-                        &trail_fig,
-                        frame.trail_center,
-                        anchor,
-                        frame.trail_unit,
-                    );
-                } else if scene.nest_stage.shown {
+                    if let Some(nest_stage) = &mut scene.nest_stage {
+                        let anchor = Vec2::splat(NEST_HALF_SIZE);
+                        let pixels = platform::pixels(&nest_stage.window);
+                        let exact = (frame.trail_center - anchor.as_dvec2() * frame.trail_unit) * pixels;
+                        nest_stage.move_to(exact.floor() / pixels);
+                        let just_shown = !nest_stage.shown;
+                        nest_stage.show_at(true, true);
+                        if just_shown
+                            && let Some(stage) = &scene.intro_stage
+                            && stage.shown
+                        {
+                            platform::show_overlay(&stage.window, false);
+                        }
+                        let trail_fig = Figure::intro_trail(trail);
+                        let _ = nest_stage.draw(
+                            &scene.renderer,
+                            &trail_fig,
+                            frame.trail_center,
+                            anchor,
+                            frame.trail_unit,
+                        );
+                    }
+                } else if let Some(nest_stage) = &mut scene.nest_stage
+                    && nest_stage.shown
+                {
                     let empty = Figure::default();
-                    let _ = scene.nest_stage.draw(
+                    let _ = nest_stage.draw(
                         &scene.renderer,
                         &empty,
                         frame.trail_center,
                         Vec2::splat(NEST_HALF_SIZE),
                         frame.trail_unit,
                     );
-                    scene.nest_stage.show(false);
+                    nest_stage.show(false);
                 }
 
                 if frame.done {
-                    if scene.nest_stage.shown {
+                    if let Some(nest_stage) = &mut scene.nest_stage
+                        && nest_stage.shown
+                    {
                         let empty = Figure::default();
-                        let _ = scene.nest_stage.draw(
+                        let _ = nest_stage.draw(
                             &scene.renderer,
                             &empty,
                             frame.trail_center,
                             Vec2::splat(NEST_HALF_SIZE),
                             frame.trail_unit,
                         );
-                        scene.nest_stage.show(false);
+                        nest_stage.show(false);
                     }
                     scene.intro = None;
                     scene.nest_drawn = None;
@@ -1012,85 +1024,99 @@ impl App {
         scene.nest_open = scene.cat.advance_nest_open(scene.nest_open, dt);
         let mut nest_pending = false;
         if scene.nest_open > 0.005 {
-            // Make the window visible BEFORE acquiring the Metal swapchain texture:
-            // on macOS a previously hidden window reports `Occluded` until un-hidden!
-            let anchor = Vec2::splat(NEST_HALF_SIZE);
-            let pixels = platform::pixels(&scene.nest_stage.window);
-            let exact = (scene.nest_screen - anchor.as_dvec2() * scene.unit) * pixels;
-            scene.nest_stage.move_to(exact.floor() / pixels);
-            let just_shown = !scene.nest_stage.shown;
-            scene.nest_stage.show_at(true, true);
-            if just_shown && scene.cat_stage.shown {
-                // Keep cat strictly above the freshly shown bed on Windows as well.
-                platform::show_overlay(&scene.cat_stage.window, false);
+            if scene.nest_stage.is_none() {
+                scene.nest_stage = Stage::create(target, &mut scene.renderer, "PawCursor Bed", NEST_HALF_SIZE).ok();
             }
-            let nest_side = scene.nest_stage.side(scene.unit);
-            let needs_draw = scene.nest_drawn.is_none_or(|(open, side, pos)| {
-                (open - scene.nest_open).abs() > 0.004 || side != nest_side || pos != scene.nest_screen
-            });
-            if needs_draw {
-                let bed = self.pet.nest_figure(scene.nest_open);
-                if scene.nest_stage.draw(&scene.renderer, &bed, scene.nest_screen, anchor, scene.unit) == Drawn::Yes {
-                    scene.nest_drawn = Some((scene.nest_open, nest_side, scene.nest_screen));
-                } else {
-                    nest_pending = true;
+            if let Some(nest_stage) = &mut scene.nest_stage {
+                // Make the window visible BEFORE acquiring the Metal swapchain texture:
+                // on macOS a previously hidden window reports `Occluded` until un-hidden!
+                let anchor = Vec2::splat(NEST_HALF_SIZE);
+                let pixels = platform::pixels(&nest_stage.window);
+                let exact = (scene.nest_screen - anchor.as_dvec2() * scene.unit) * pixels;
+                nest_stage.move_to(exact.floor() / pixels);
+                let just_shown = !nest_stage.shown;
+                nest_stage.show_at(true, true);
+                if just_shown && scene.cat_stage.shown {
+                    // Keep cat strictly above the freshly shown bed on Windows as well.
+                    platform::show_overlay(&scene.cat_stage.window, false);
+                }
+                let nest_side = nest_stage.side(scene.unit);
+                let needs_draw = scene.nest_drawn.is_none_or(|(open, side, pos)| {
+                    (open - scene.nest_open).abs() > 0.004 || side != nest_side || pos != scene.nest_screen
+                });
+                if needs_draw {
+                    let bed = self.pet.nest_figure(scene.nest_open);
+                    if nest_stage.draw(&scene.renderer, &bed, scene.nest_screen, anchor, scene.unit) == Drawn::Yes {
+                        scene.nest_drawn = Some((scene.nest_open, nest_side, scene.nest_screen));
+                    } else {
+                        nest_pending = true;
+                    }
                 }
             }
         } else {
-            if scene.nest_stage.shown {
-                // Clear surface to transparent before hiding so re-showing never flashes a stale frame.
-                let empty = Figure::default();
-                let anchor = Vec2::splat(NEST_HALF_SIZE);
-                let _ = scene.nest_stage.draw(&scene.renderer, &empty, scene.nest_screen, anchor, scene.unit);
+            if let Some(nest_stage) = &mut scene.nest_stage {
+                if nest_stage.shown {
+                    // Clear surface to transparent before hiding so re-showing never flashes a stale frame.
+                    let empty = Figure::default();
+                    let anchor = Vec2::splat(NEST_HALF_SIZE);
+                    let _ = nest_stage.draw(&scene.renderer, &empty, scene.nest_screen, anchor, scene.unit);
+                }
+                nest_stage.show(false);
             }
-            scene.nest_stage.show(false);
             scene.nest_drawn = None;
         }
 
         // Render the independent interactive toy ball in its own lightweight window.
         let mut toy_pending = false;
         if let Some(yarn) = scene.cat.yarn.filter(|y| y.opacity > 0.01) {
-            let toy_screen = yarn.pos.as_dvec2() * scene.unit;
-            let below_cat = yarn.pos.y < scene.cat.screen().y;
-            let pixels = platform::pixels(&scene.toy_stage.window);
-            let exact = (toy_screen - TOY_ANCHOR.as_dvec2() * scene.unit) * pixels;
-            scene.toy_stage.move_to(exact.floor() / pixels);
-            let just_shown = !scene.toy_stage.shown;
-            scene.toy_stage.show_at(true, below_cat);
-            if just_shown || scene.toy_below_cat != below_cat {
-                scene.toy_below_cat = below_cat;
-                if below_cat {
-                    platform::keep_below_cat(&scene.toy_stage.window);
-                    if scene.cat_stage.shown {
-                        platform::show_overlay(&scene.cat_stage.window, false);
-                    }
-                } else {
-                    platform::keep_on_top(&scene.toy_stage.window);
-                }
+            if scene.toy_stage.is_none() {
+                scene.toy_stage = Stage::create(target, &mut scene.renderer, "PawCursor Toy", TOY_HALF_SIZE).ok();
             }
-            let toy_side = scene.toy_stage.side(scene.unit);
-            let needs_draw = scene.toy_drawn.is_none_or(|(pos, h, ang, op, side)| {
-                pos.distance(toy_screen) > 0.25
-                    || (h - yarn.height).abs() > 0.08
-                    || (ang - yarn.angle).abs() > 0.008
-                    || (op - yarn.opacity).abs() > 0.008
-                    || side != toy_side
-            });
-            if needs_draw {
-                let fig = self.pet.toy_figure(yarn);
-                if scene.toy_stage.draw(&scene.renderer, &fig, toy_screen, TOY_ANCHOR, scene.unit) == Drawn::Yes {
-                    scene.toy_drawn = Some((toy_screen, yarn.height, yarn.angle, yarn.opacity, toy_side));
-                } else {
-                    toy_pending = true;
+            if let Some(toy_stage) = &mut scene.toy_stage {
+                let toy_screen = yarn.pos.as_dvec2() * scene.unit;
+                let below_cat = yarn.pos.y < scene.cat.screen().y;
+                let pixels = platform::pixels(&toy_stage.window);
+                let exact = (toy_screen - TOY_ANCHOR.as_dvec2() * scene.unit) * pixels;
+                toy_stage.move_to(exact.floor() / pixels);
+                let just_shown = !toy_stage.shown;
+                toy_stage.show_at(true, below_cat);
+                if just_shown || scene.toy_below_cat != below_cat {
+                    scene.toy_below_cat = below_cat;
+                    if below_cat {
+                        platform::keep_below_cat(&toy_stage.window);
+                        if scene.cat_stage.shown {
+                            platform::show_overlay(&scene.cat_stage.window, false);
+                        }
+                    } else {
+                        platform::keep_on_top(&toy_stage.window);
+                    }
+                }
+                let toy_side = toy_stage.side(scene.unit);
+                let needs_draw = scene.toy_drawn.is_none_or(|(pos, h, ang, op, side)| {
+                    pos.distance(toy_screen) > 0.25
+                        || (h - yarn.height).abs() > 0.08
+                        || (ang - yarn.angle).abs() > 0.008
+                        || (op - yarn.opacity).abs() > 0.008
+                        || side != toy_side
+                });
+                if needs_draw {
+                    let fig = self.pet.toy_figure(yarn);
+                    if toy_stage.draw(&scene.renderer, &fig, toy_screen, TOY_ANCHOR, scene.unit) == Drawn::Yes {
+                        scene.toy_drawn = Some((toy_screen, yarn.height, yarn.angle, yarn.opacity, toy_side));
+                    } else {
+                        toy_pending = true;
+                    }
                 }
             }
         } else {
-            if scene.toy_stage.shown {
-                let empty = Figure::default();
-                let last_pos = scene.toy_drawn.map_or(scene.pointer, |(p, ..)| p);
-                let _ = scene.toy_stage.draw(&scene.renderer, &empty, last_pos, TOY_ANCHOR, scene.unit);
+            if let Some(toy_stage) = &mut scene.toy_stage {
+                if toy_stage.shown {
+                    let empty = Figure::default();
+                    let last_pos = scene.toy_drawn.map_or(scene.pointer, |(p, ..)| p);
+                    let _ = toy_stage.draw(&scene.renderer, &empty, last_pos, TOY_ANCHOR, scene.unit);
+                }
+                toy_stage.show(false);
             }
-            scene.toy_stage.show(false);
             scene.toy_drawn = None;
         }
 
@@ -1167,19 +1193,27 @@ impl App {
         measured!(Cursor, scene.replace_arrow(want_replace, now));
         if now - scene.on_top_checked > ON_TOP_CHECK {
             scene.on_top_checked = now;
-            if scene.nest_stage.shown {
-                platform::keep_below_cat(&scene.nest_stage.window);
+            if let Some(nest_stage) = &scene.nest_stage
+                && nest_stage.shown
+            {
+                platform::keep_below_cat(&nest_stage.window);
             }
-            if scene.toy_stage.shown && scene.toy_below_cat {
-                platform::keep_below_cat(&scene.toy_stage.window);
+            if let Some(toy_stage) = &scene.toy_stage
+                && toy_stage.shown
+                && scene.toy_below_cat
+            {
+                platform::keep_below_cat(&toy_stage.window);
             }
             for stage in iter::once(&scene.cat_stage).chain(&scene.dot_stage) {
                 if stage.shown {
                     platform::keep_on_top(&stage.window);
                 }
             }
-            if scene.toy_stage.shown && !scene.toy_below_cat {
-                platform::keep_on_top(&scene.toy_stage.window);
+            if let Some(toy_stage) = &scene.toy_stage
+                && toy_stage.shown
+                && !scene.toy_below_cat
+            {
+                platform::keep_on_top(&toy_stage.window);
             }
         }
         if let Some(pos) = save_nest_pos {
@@ -1208,14 +1242,19 @@ fn scaled_cat_position(pointer: DVec2, cat_at: DVec2, scale: f64) -> DVec2 {
 
 impl Scene {
     fn set_nest_interactive(&mut self, interactive: bool, dragging: bool) {
+        let Some(nest_stage) = &self.nest_stage else {
+            self.nest_hittest = false;
+            self.nest_grabbing = false;
+            return;
+        };
         let changed = self.nest_hittest != interactive;
         if changed {
             self.nest_hittest = interactive;
-            let _ = self.nest_stage.window.set_cursor_hittest(interactive);
+            let _ = nest_stage.window.set_cursor_hittest(interactive);
         }
         if interactive && (changed || self.nest_grabbing != dragging) {
             self.nest_grabbing = dragging;
-            self.nest_stage.window.set_cursor(if dragging { CursorIcon::Grabbing } else { CursorIcon::Grab });
+            nest_stage.window.set_cursor(if dragging { CursorIcon::Grabbing } else { CursorIcon::Grab });
         } else if !interactive {
             self.nest_grabbing = false;
         }
@@ -1270,15 +1309,10 @@ impl ApplicationHandler for App {
         if let WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } = event {
             // The size follows the pointer's display, not the window's.
             let (unit, scale) = (scene.unit, scene.scale);
+            let nest = scene.nest_stage.as_mut().map(|stage| (stage, unit));
+            let toy = scene.toy_stage.as_mut().map(|stage| (stage, unit));
             let dot = scene.dot_stage.as_mut().map(|stage| (stage, scale));
-            for (stage, u) in [
-                (&mut scene.cat_stage, unit),
-                (&mut scene.nest_stage, unit),
-                (&mut scene.toy_stage, unit),
-            ]
-            .into_iter()
-            .chain(dot)
-            {
+            for (stage, u) in iter::once((&mut scene.cat_stage, unit)).chain(nest).chain(toy).chain(dot) {
                 if stage.window.id() == id {
                     stage.last_corner = None;
                     let side = stage.side(u);
@@ -1292,7 +1326,7 @@ impl ApplicationHandler for App {
         if self.scene.is_none() {
             return;
         }
-        match self.tick() {
+        match self.tick(target) {
             Some(next) => {
                 #[cfg(feature = "perf")]
                 if let Some(scene) = &self.scene {

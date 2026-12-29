@@ -130,14 +130,26 @@ impl Renderer {
         .map_err(error)?;
         let direct = cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let required_limits = device_limits(&adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: if direct { wgpu::Features::MAPPABLE_PRIMARY_BUFFERS } else { wgpu::Features::empty() },
+            required_limits,
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(error)?;
 
-        let shader = device.create_shader_module(wgpu::include_wgsl!("figure.wgsl"));
+        // SAFETY: `figure.wgsl` is our built-in static shader and `pack_scene` clamps
+        // every loop count (`prim_count <= MAX_PRIMS`, `marks <= stroke_count <= MAX_STROKES`,
+        // `pads <= 4`) and every shader array index (`pid < 12`, `color_group < 16`).
+        // Skipping Naga runtime bounds checks & 64-bit loop-bounding counters drastically
+        // speeds up DX12 FXC shader compilation on Windows cold start.
+        let shader = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::include_wgsl!("figure.wgsl"),
+                wgpu::ShaderRuntimeChecks::unchecked(),
+            )
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -328,10 +340,10 @@ impl Renderer {
     /// Draws a figure in the middle of a square image, as large as makes the
     /// longer of its sides `fill` pixels.
     pub fn fitted(&mut self, figure: &Figure, fill: f32, size: u32) -> Result<Vec<u8>, Error> {
-        // Large enough to measure it to a fraction of a pixel, with the origin
-        // low because the pet stands on it.
-        const SIDE: u32 = 512;
-        const UNIT: f32 = 3.0;
+        // 128x128 is accurate to <0.25 px at 64x64 tray resolution while cutting
+        // startup GPU readback pixel work by 16x compared to 512x512.
+        const SIDE: u32 = 128;
+        const UNIT: f32 = 0.75;
         let from = vec2(0.5, 0.7) * SIDE as f32;
         let large = self.image(figure, from, UNIT, SIDE)?;
         let (mut least, mut most) = (Vec2::MAX, Vec2::MIN);
@@ -349,7 +361,15 @@ impl Renderer {
 
     /// Draws a figure in a square image, as premultiplied RGBA.
     pub fn image(&mut self, figure: &Figure, origin: Vec2, unit: f32, size: u32) -> Result<Vec<u8>, Error> {
-        let format = wgpu::TextureFormat::Rgba8Unorm;
+        // Reuse an already-compiled plain 8-bit pipeline format (e.g. `Bgra8Unorm` on
+        // Windows DX12 / macOS Metal) to avoid a second full shader compile at startup.
+        let format = if self.pipelines.contains_key(&wgpu::TextureFormat::Rgba8Unorm) {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else if self.pipelines.contains_key(&wgpu::TextureFormat::Bgra8Unorm) {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         self.prepare(format);
         let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -384,8 +404,35 @@ impl Renderer {
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(error)?;
         let mapped = buffer.slice(..).get_mapped_range().map_err(error)?;
-        Ok(mapped.chunks(row as usize).flat_map(|r| &r[..size as usize * 4]).copied().collect())
+        let mut pixels: Vec<u8> = mapped.chunks(row as usize).flat_map(|r| &r[..size as usize * 4]).copied().collect();
+        if format == wgpu::TextureFormat::Bgra8Unorm {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(pixels)
     }
+}
+
+/// Clamps default device limits to what the adapter actually supports so older
+/// Linux GLES/EGL drivers (e.g. `max_color_attachments = 2`) still succeed.
+fn device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits::default().or_worse_values_from(adapter_limits)
+}
+
+#[cfg(test)]
+#[test]
+fn device_limits_clamp_for_restricted_gles_adapters() {
+    let restricted = wgpu::Limits {
+        max_color_attachments: 2,
+        max_uniform_buffer_binding_size: 16384,
+        max_compute_workgroups_per_dimension: 0,
+        ..wgpu::Limits::downlevel_webgl2_defaults()
+    };
+    let requested = device_limits(&restricted);
+    assert!(requested.check_limits(&restricted));
+    assert_eq!(requested.max_color_attachments, 2);
+    assert!(requested.max_uniform_buffer_binding_size >= size_of::<Scene>() as u64);
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

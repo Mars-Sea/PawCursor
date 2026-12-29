@@ -27,7 +27,7 @@ function compareSemver(a: string, b: string): number {
 }
 
 export const FALLBACK_APP_VERSION =
-  normalizeVersionTag(typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : undefined) ?? 'v0.3.1';
+  normalizeVersionTag(typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : undefined) ?? 'v0.3.2';
 
 export async function fetchLatestReleaseVersion(signal?: AbortSignal): Promise<string | null> {
   const controller = new AbortController();

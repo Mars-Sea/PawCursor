@@ -236,8 +236,9 @@ pub fn pack_scene(figure: &Figure, origin: Vec2, unit: f32, width_px: f32, heigh
     let mut scene = <Scene as bytemuck::Zeroable>::zeroed();
     let prim_count = figure.prims.len().min(MAX_PRIMS);
     let stroke_count = figure.strokes.len().min(MAX_STROKES);
+    let marks = figure.marks.min(stroke_count);
     let shadow_on = f32::from(figure.shadow_radius > 0.0);
-    scene.view = [unit, prim_count as f32, figure.marks as f32, stroke_count as f32];
+    scene.view = [unit, prim_count as f32, marks as f32, stroke_count as f32];
     scene.place = [origin.x, origin.y, figure.shadow_radii.x * shadow_on, figure.shadow_radii.y * shadow_on];
     scene.shadow = [figure.shadow_center.x, figure.shadow_center.y, figure.shadow_alpha * shadow_on, figure.crouch_g];
     scene.fur = [figure.fur[0], figure.fur[1], figure.fur[2], figure.outline_w];
