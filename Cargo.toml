@@ -1,6 +1,6 @@
 [package]
 name = "cat-cursor"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 description = "PawCursor — a living pet companion that replaces the mouse arrow on macOS, Windows, and Linux"
 license = "AGPL-3.0-only"
@@ -109,6 +109,9 @@ windows-sys = { optional = true, version = "0.101", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "31", default-features = false, features = ["vulkan", "gles", "wgsl"], optional = true }
 x11rb = { version = "0.13", features = ["xfixes", "xinput", "shape", "resource_manager"], optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+naga = { version = "31", default-features = false, features = ["wgsl-in", "hlsl-out"] }
 
 [profile.release]
 codegen-units = 1

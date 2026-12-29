@@ -8,7 +8,9 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(has_precompiled_dxbc)");
     println!("cargo:rerun-if-changed=assets/icon/app.ico");
+    println!("cargo:rerun-if-changed=src/figure.wgsl");
     println!("cargo:rerun-if-changed=build.rs");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -19,6 +21,14 @@ fn main() {
     let ico_path = manifest_dir.join("assets").join("icon").join("app.ico");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    #[cfg(windows)]
+    if env::var("CARGO_FEATURE_DESKTOP").is_ok() {
+        match precompile_dxbc(&manifest_dir.join("src").join("figure.wgsl"), &out_dir) {
+            Ok(()) => println!("cargo:rustc-cfg=has_precompiled_dxbc"),
+            Err(err) => println!("cargo:warning=DXBC precompilation skipped (falling back to runtime FXC): {err}"),
+        }
+    }
 
     if target_env == "msvc" {
         let res_path = out_dir.join("pawcursor.res");
@@ -138,4 +148,160 @@ fn build_win32_res(ico: &[u8]) -> Result<Vec<u8>, String> {
 
     write_resource(&mut res, 14 /* RT_GROUP_ICON */, 1, &group);
     Ok(res)
+}
+
+#[cfg(windows)]
+fn precompile_dxbc(wgsl_path: &Path, out_dir: &Path) -> Result<(), String> {
+    use naga::{
+        ResourceBinding, ShaderStage,
+        back::hlsl,
+        front::wgsl,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    use std::ffi::CString;
+
+    let wgsl_src = fs::read_to_string(wgsl_path).map_err(|e| format!("read {}: {e}", wgsl_path.display()))?;
+    let module = wgsl::parse_str(&wgsl_src).map_err(|e| format!("WGSL parse failed: {}", e.emit_to_string(&wgsl_src)))?;
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|e| format!("WGSL validate failed: {e}"))?;
+
+    let mut binding_map = hlsl::BindingMap::default();
+    binding_map.insert(
+        ResourceBinding { group: 0, binding: 0 },
+        hlsl::BindTarget { space: 0, register: 0, ..Default::default() },
+    );
+    let options = hlsl::Options {
+        shader_model: hlsl::ShaderModel::V5_1,
+        binding_map,
+        fake_missing_bindings: false,
+        zero_initialize_workgroup_memory: false,
+        restrict_indexing: false,
+        force_loop_bounding: false,
+        ..Default::default()
+    };
+
+    let frag_ep = hlsl::FragmentEntryPoint::new(&module, "fs").ok_or("missing fs entry point")?;
+    let compile_stage = |stage: ShaderStage, ep_name: &str, target: &str, with_frag: bool| -> Result<Vec<u8>, String> {
+        let pipeline_options = hlsl::PipelineOptions {
+            entry_point: Some((stage, ep_name.to_string())),
+            multisampled: false,
+        };
+        let mut hlsl_src = String::new();
+        let mut writer = hlsl::Writer::new(&mut hlsl_src, &options, &pipeline_options);
+        let reflection = writer
+            .write(&module, &info, with_frag.then_some(&frag_ep))
+            .map_err(|e| format!("HLSL write ({ep_name}): {e}"))?;
+        let hlsl_ep = reflection
+            .entry_point_names
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing reflected entry point for {ep_name}"))?
+            .map_err(|e| format!("reflected entry point error ({ep_name}): {e}"))?;
+        let c_ep = CString::new(hlsl_ep).map_err(|e| e.to_string())?;
+        let c_target = CString::new(target).map_err(|e| e.to_string())?;
+        fxc_compile(&hlsl_src, &c_ep, &c_target)
+    };
+
+    let vs_dxbc = compile_stage(ShaderStage::Vertex, "vs", "vs_5_1", true)?;
+    let fs_dxbc = compile_stage(ShaderStage::Fragment, "fs", "ps_5_1", false)?;
+    fs::write(out_dir.join("figure_vs.dxbc"), vs_dxbc).map_err(|e| e.to_string())?;
+    fs::write(out_dir.join("figure_fs.dxbc"), fs_dxbc).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn fxc_compile(source: &str, entry_point: &std::ffi::CStr, target: &std::ffi::CStr) -> Result<Vec<u8>, String> {
+    use std::ffi::{c_char, c_void};
+    use std::ptr::{null, null_mut};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *const c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    type D3DCompileFn = unsafe extern "system" fn(
+        src_data: *const c_void,
+        src_data_size: usize,
+        source_name: *const c_char,
+        defines: *const c_void,
+        include: *const c_void,
+        entrypoint: *const c_char,
+        target: *const c_char,
+        flags1: u32,
+        flags2: u32,
+        code: *mut *mut c_void,
+        error_msgs: *mut *mut c_void,
+    ) -> i32;
+
+    #[repr(C)]
+    struct ID3DBlobVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_buffer_pointer: unsafe extern "system" fn(*mut c_void) -> *const c_void,
+        get_buffer_size: unsafe extern "system" fn(*mut c_void) -> usize,
+    }
+
+    unsafe fn blob_bytes(blob: *mut c_void) -> Vec<u8> {
+        let vtbl = unsafe { &**(blob.cast::<*const ID3DBlobVtbl>()) };
+        let ptr = unsafe { (vtbl.get_buffer_pointer)(blob) }.cast::<u8>();
+        let len = unsafe { (vtbl.get_buffer_size)(blob) };
+        let out = if ptr.is_null() || len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+        };
+        unsafe { (vtbl.release)(blob) };
+        out
+    }
+
+    const D3DCOMPILE_ENABLE_STRICTNESS: u32 = 1 << 11;
+    const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
+    // SAFETY: Standard Win32 dynamic load of system d3dcompiler_47.dll and COM blob cleanup.
+    unsafe {
+        let lib = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr());
+        if lib.is_null() {
+            return Err("d3dcompiler_47.dll not found".into());
+        }
+        let proc = GetProcAddress(lib, c"D3DCompile".as_ptr());
+        if proc.is_null() {
+            FreeLibrary(lib);
+            return Err("D3DCompile symbol not found in d3dcompiler_47.dll".into());
+        }
+        let compile: D3DCompileFn = std::mem::transmute(proc);
+        let mut code: *mut c_void = null_mut();
+        let mut errors: *mut c_void = null_mut();
+        let hr = compile(
+            source.as_ptr().cast(),
+            source.len(),
+            c"figure.wgsl".as_ptr(),
+            null(),
+            null(),
+            entry_point.as_ptr(),
+            target.as_ptr(),
+            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            &mut errors,
+        );
+        let err_text = if !errors.is_null() {
+            String::from_utf8_lossy(&blob_bytes(errors)).into_owned()
+        } else {
+            String::new()
+        };
+        let result = if hr >= 0 && !code.is_null() {
+            Ok(blob_bytes(code))
+        } else {
+            if !code.is_null() {
+                let _ = blob_bytes(code);
+            }
+            Err(format!("D3DCompile failed (HRESULT=0x{:08x}): {err_text}", hr as u32))
+        };
+        FreeLibrary(lib);
+        result
+    }
 }

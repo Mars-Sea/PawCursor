@@ -131,10 +131,39 @@ struct Stage {
 
 impl Stage {
     fn create(target: &ActiveEventLoop, renderer: &mut Renderer, title: &str, half: f32) -> Result<Self, Box<dyn Error>> {
+        Self::create_sized(target, renderer, title, half, 64)
+    }
+
+    fn create_sized(
+        target: &ActiveEventLoop,
+        renderer: &mut Renderer,
+        title: &str,
+        half: f32,
+        initial_size: u32,
+    ) -> Result<Self, Box<dyn Error>> {
         let window = Self::window(target, title)?;
-        let surface = renderer.surface(window.clone().into())?;
-        let canvas = renderer.canvas(surface, 64)?;
+        let canvas = Self::canvas_for(renderer, &window, initial_size, None)?;
         Ok(Stage { window, canvas, half, shown: false, last_corner: None })
+    }
+
+    fn canvas_for(
+        renderer: &mut Renderer,
+        window: &Arc<Window>,
+        initial_size: u32,
+        existing_surface: Option<wgpu::Surface<'static>>,
+    ) -> Result<Canvas, Box<dyn Error>> {
+        #[cfg(target_os = "linux")]
+        if platform::needs_x11_present(renderer.backend())
+            && let Some(presenter) = platform::x11_presenter(window)
+        {
+            drop(existing_surface);
+            return Ok(renderer.offscreen_canvas(initial_size, presenter));
+        }
+        let surface = match existing_surface {
+            Some(surface) => surface,
+            None => renderer.surface(window.clone().into())?,
+        };
+        Ok(renderer.canvas(surface, initial_size)?)
     }
 
     fn window(target: &ActiveEventLoop, title: &str) -> Result<Arc<Window>, Box<dyn Error>> {
@@ -501,16 +530,12 @@ impl App {
         let cat_window = Stage::window(target, "PawCursor")?;
         let (mut renderer, surface) =
             Renderer::new_with_display(Some(Box::new(cat_window.clone())), Some(cat_window.clone().into()))?;
-        let surface = surface.ok_or("no surface")?;
-        let canvas = renderer.canvas(surface, 64)?;
+        let canvas = Stage::canvas_for(&mut renderer, &cat_window, 64, surface)?;
         let cat_stage = Stage { window: cat_window, canvas, half: HALF_SIZE, shown: false, last_corner: None };
         let dot_stage = if platform::POINT_IS_CURSOR {
             None
         } else {
-            let window = Stage::window(target, "PawCursor Point")?;
-            let surface = renderer.surface(window.clone().into())?;
-            let canvas = renderer.canvas(surface, 32)?;
-            Some(Stage { window, canvas, half: DOT_HALF_SIZE, shown: false, last_corner: None })
+            Some(Stage::create_sized(target, &mut renderer, "PawCursor Point", DOT_HALF_SIZE, 32)?)
         };
 
         let tray = Tray::new(&mut renderer, &self.settings, self.pets.entries(), &self.pet)?;
@@ -540,10 +565,7 @@ impl App {
             Intro::new(disp_origin, disp_size, scale, unit, pixels, NEST_HALF_SIZE)
         });
         let intro_stage = if intro.is_some() {
-            let intro_window = Stage::window(target, "PawCursor Intro")?;
-            let intro_surface = renderer.surface(intro_window.clone().into())?;
-            let intro_canvas = renderer.canvas(intro_surface, 64)?;
-            Some(Stage { window: intro_window, canvas: intro_canvas, half: HALF_SIZE, shown: false, last_corner: None })
+            Some(Stage::create(target, &mut renderer, "PawCursor Intro", HALF_SIZE)?)
         } else {
             None
         };

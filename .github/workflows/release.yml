@@ -153,6 +153,13 @@ jobs:
           Copy-Item "target\${{ matrix.target }}\release\cat-cursor.exe" $out
           $proc = Start-Process -FilePath $out -ArgumentList "--check", "black" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+          $preview = "release\smoke-black.png"
+          $t = Measure-Command {
+            $proc = Start-Process -FilePath $out -ArgumentList "--preview", "black", $preview -Wait -PassThru
+          }
+          if ($proc.ExitCode -ne 0 -or -not (Test-Path $preview)) { exit 1 }
+          Write-Host ("Windows DX12 preview smoke test passed in {0:F2}s" -f $t.TotalSeconds)
+          Remove-Item $preview -Force
           Get-Item $out | Format-Table Name, Length
 
       - name: Upload Windows artifact (${{ matrix.arch }})

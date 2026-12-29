@@ -49,17 +49,54 @@ pub struct Renderer {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    shader: wgpu::ShaderModule,
+    shaders: Shaders,
     layout: wgpu::BindGroupLayout,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     uploads: Vec<MappedScene>,
 }
 
-/// A window's surface, with the values its shader reads.
+enum Shaders {
+    Combined(wgpu::ShaderModule),
+    #[cfg(all(target_os = "windows", has_precompiled_dxbc))]
+    Split {
+        vs: wgpu::ShaderModule,
+        fs: wgpu::ShaderModule,
+    },
+}
+
+impl Shaders {
+    fn modules(&self) -> (&wgpu::ShaderModule, &wgpu::ShaderModule) {
+        match self {
+            Self::Combined(module) => (module, module),
+            #[cfg(all(target_os = "windows", has_precompiled_dxbc))]
+            Self::Split { vs, fs } => (vs, fs),
+        }
+    }
+}
+
+/// Callback receiving a square `size x size` premultiplied BGRA frame.
+pub type FramePresenter = Box<dyn FnMut(u32, &[u8])>;
+
+/// A window's surface (or offscreen BGRA presenter), with the values its shader reads.
 pub struct Canvas {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    kind: CanvasKind,
     scene: SceneBuffer,
+}
+
+enum CanvasKind {
+    Surface { surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration },
+    Offscreen(OffscreenTarget),
+}
+
+struct OffscreenTarget {
+    size: u32,
+    format: wgpu::TextureFormat,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+    row_bytes: u32,
+    bgra: Vec<u8>,
+    present: FramePresenter,
 }
 
 struct SceneBuffer {
@@ -130,25 +167,80 @@ impl Renderer {
         .map_err(error)?;
         let direct = cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        #[cfg(all(target_os = "windows", has_precompiled_dxbc))]
+        let use_precompiled = adapter.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
+        let required_features = {
+            #[cfg(all(target_os = "windows", has_precompiled_dxbc))]
+            {
+                let base = if direct { wgpu::Features::MAPPABLE_PRIMARY_BUFFERS } else { wgpu::Features::empty() };
+                if use_precompiled { base | wgpu::Features::PASSTHROUGH_SHADERS } else { base }
+            }
+            #[cfg(not(all(target_os = "windows", has_precompiled_dxbc)))]
+            {
+                if direct { wgpu::Features::MAPPABLE_PRIMARY_BUFFERS } else { wgpu::Features::empty() }
+            }
+        };
         let required_limits = device_limits(&adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: if direct { wgpu::Features::MAPPABLE_PRIMARY_BUFFERS } else { wgpu::Features::empty() },
+            required_features,
             required_limits,
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(error)?;
 
-        // SAFETY: `figure.wgsl` is our built-in static shader and `pack_scene` clamps
-        // every loop count (`prim_count <= MAX_PRIMS`, `marks <= stroke_count <= MAX_STROKES`,
-        // `pads <= 4`) and every shader array index (`pid < 12`, `color_group < 16`).
-        // Skipping Naga runtime bounds checks & 64-bit loop-bounding counters drastically
-        // speeds up DX12 FXC shader compilation on Windows cold start.
-        let shader = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::include_wgsl!("figure.wgsl"),
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
+        #[cfg(all(target_os = "windows", has_precompiled_dxbc))]
+        let shaders = if use_precompiled {
+            use std::borrow::Cow;
+            const VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/figure_vs.dxbc"));
+            const FS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/figure_fs.dxbc"));
+            // SAFETY: Both DXBC blobs were compiled in `build.rs` from `src/figure.wgsl`
+            // using Naga's HLSL SM 5.1 output matching our single `(0, 0) -> b0/space0` layout.
+            let vs = unsafe {
+                device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                    label: Some("figure.wgsl (vs dxbc)"),
+                    entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
+                        name: Cow::Borrowed("vs"),
+                        workgroup_size: (0, 0, 0),
+                    }]),
+                    dxil: Some(Cow::Borrowed(VS_DXBC)),
+                    ..Default::default()
+                })
+            };
+            let fs = unsafe {
+                device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                    label: Some("figure.wgsl (fs dxbc)"),
+                    entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
+                        name: Cow::Borrowed("fs"),
+                        workgroup_size: (0, 0, 0),
+                    }]),
+                    dxil: Some(Cow::Borrowed(FS_DXBC)),
+                    ..Default::default()
+                })
+            };
+            Shaders::Split { vs, fs }
+        } else {
+            // SAFETY: Built-in trusted shader with all counts/indices clamped by `pack_scene`.
+            let module = unsafe {
+                device.create_shader_module_trusted(
+                    wgpu::include_wgsl!("figure.wgsl"),
+                    wgpu::ShaderRuntimeChecks::unchecked(),
+                )
+            };
+            Shaders::Combined(module)
+        };
+        #[cfg(not(all(target_os = "windows", has_precompiled_dxbc)))]
+        let shaders = {
+            // SAFETY: `figure.wgsl` is our built-in static shader and `pack_scene` clamps
+            // every loop count (`prim_count <= MAX_PRIMS`, `marks <= stroke_count <= MAX_STROKES`,
+            // `pads <= 4`) and every shader array index (`pid < 12`, `color_group < 16`).
+            let module = unsafe {
+                device.create_shader_module_trusted(
+                    wgpu::include_wgsl!("figure.wgsl"),
+                    wgpu::ShaderRuntimeChecks::unchecked(),
+                )
+            };
+            Shaders::Combined(module)
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -165,7 +257,7 @@ impl Renderer {
         });
         let pipelines = HashMap::new();
         let mut renderer =
-            Renderer { instance, adapter, device, queue, shader, layout, pipelines, uploads: Vec::new() };
+            Renderer { instance, adapter, device, queue, shaders, layout, pipelines, uploads: Vec::new() };
         if direct {
             // Shared across windows. Never wait for a slot or grow the pool.
             for _ in 0..4 {
@@ -176,8 +268,54 @@ impl Renderer {
         Ok((renderer, surface))
     }
 
+    pub fn backend(&self) -> wgpu::Backend {
+        self.adapter.get_info().backend
+    }
+
     pub fn surface(&self, target: wgpu::SurfaceTarget<'static>) -> Result<wgpu::Surface<'static>, Error> {
         self.instance.create_surface(target).map_err(error)
+    }
+
+    /// Creates a canvas backed by an offscreen RGBA8 GPU texture that hands
+    /// premultiplied BGRA pixels to `present` each frame. Used on Linux X11
+    /// when EGL/GLES window surfaces fail visual matching or when no X11
+    /// compositor is active.
+    pub fn offscreen_canvas(&mut self, size: u32, present: FramePresenter) -> Canvas {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        self.prepare(format);
+        let target = self.make_offscreen(size.max(1), format, Vec::new(), present);
+        Canvas { kind: CanvasKind::Offscreen(target), scene: self.scene(false) }
+    }
+
+    fn make_offscreen(
+        &self,
+        size: u32,
+        format: wgpu::TextureFormat,
+        mut bgra: Vec<u8>,
+        present: FramePresenter,
+    ) -> OffscreenTarget {
+        let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        let row_bytes = (size * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row_bytes * size),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        bgra.resize((size * size * 4) as usize, 0);
+        OffscreenTarget { size, format, texture, view, buffer, row_bytes, bgra, present }
     }
 
     pub fn canvas(&mut self, surface: wgpu::Surface<'static>, size: u32) -> Result<Canvas, Error> {
@@ -208,7 +346,7 @@ impl Renderer {
         config.desired_maximum_frame_latency = 2;
         surface.configure(&self.device, &config);
         self.prepare(format);
-        Ok(Canvas { surface, config, scene: self.scene(false) })
+        Ok(Canvas { kind: CanvasKind::Surface { surface, config }, scene: self.scene(false) })
     }
 
     fn scene(&self, mapped: bool) -> SceneBuffer {
@@ -228,7 +366,7 @@ impl Renderer {
     }
 
     fn prepare(&mut self, format: wgpu::TextureFormat) {
-        let (device, shader) = (&self.device, &self.shader);
+        let (device, (vs_module, fs_module)) = (&self.device, self.shaders.modules());
         let layouts = [Some(&self.layout)];
         self.pipelines.entry(format).or_insert_with(|| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -240,13 +378,13 @@ impl Renderer {
                 label: None,
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
-                    module: shader,
+                    module: vs_module,
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: shader,
+                    module: fs_module,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
                     targets: &[Some(format.into())],
@@ -309,31 +447,96 @@ impl Renderer {
         unit: f32,
         before_present: impl FnOnce(),
     ) -> Drawn {
-        use wgpu::CurrentSurfaceTexture as Current;
-        let frame = match canvas.surface.get_current_texture() {
-            Current::Success(frame) => frame,
-            Current::Suboptimal(_) | Current::Outdated | Current::Lost => {
-                canvas.surface.configure(&self.device, &canvas.config);
-                match canvas.surface.get_current_texture() {
-                    Current::Success(frame) | Current::Suboptimal(frame) => frame,
-                    _ => return Drawn::NotNow,
-                }
+        match &mut canvas.kind {
+            CanvasKind::Surface { surface, config } => {
+                use wgpu::CurrentSurfaceTexture as Current;
+                let frame = match surface.get_current_texture() {
+                    Current::Success(frame) => frame,
+                    Current::Suboptimal(_) | Current::Outdated | Current::Lost => {
+                        surface.configure(&self.device, config);
+                        match surface.get_current_texture() {
+                            Current::Success(frame) | Current::Suboptimal(frame) => frame,
+                            _ => return Drawn::NotNow,
+                        }
+                    }
+                    Current::Timeout | Current::Occluded | Current::Validation => return Drawn::NotNow,
+                };
+                let view = frame.texture.create_view(&Default::default());
+                let encoder = self.encode(&view, config.format, &canvas.scene, figure, origin, unit, config.width);
+                self.queue.submit([encoder.finish()]);
+                before_present();
+                self.queue.present(frame);
+                Drawn::Yes
             }
-            Current::Timeout | Current::Occluded | Current::Validation => return Drawn::NotNow,
-        };
-        let view = frame.texture.create_view(&Default::default());
-        let encoder =
-            self.encode(&view, canvas.config.format, &canvas.scene, figure, origin, unit, canvas.config.width);
-        self.queue.submit([encoder.finish()]);
-        before_present();
-        self.queue.present(frame);
-        Drawn::Yes
+            CanvasKind::Offscreen(target) => {
+                let size = target.size;
+                let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 };
+                let mut encoder =
+                    self.encode(&target.view, target.format, &canvas.scene, figure, origin, unit, size);
+                encoder.copy_texture_to_buffer(
+                    target.texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &target.buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(target.row_bytes),
+                            rows_per_image: None,
+                        },
+                    },
+                    extent,
+                );
+                self.queue.submit([encoder.finish()]);
+                target.buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                if self.device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+                    return Drawn::NotNow;
+                }
+                {
+                    let Ok(mapped) = target.buffer.slice(..).get_mapped_range() else {
+                        target.buffer.unmap();
+                        return Drawn::NotNow;
+                    };
+                    let row_stride = target.row_bytes as usize;
+                    let width_bytes = size as usize * 4;
+                    let swap_rb = target.format == wgpu::TextureFormat::Rgba8Unorm;
+                    for (row_idx, dst_row) in target.bgra.chunks_exact_mut(width_bytes).enumerate() {
+                        let src_row = &mapped[row_idx * row_stride..row_idx * row_stride + width_bytes];
+                        if swap_rb {
+                            for (dst, src) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                                dst[0] = src[2];
+                                dst[1] = src[1];
+                                dst[2] = src[0];
+                                dst[3] = src[3];
+                            }
+                        } else {
+                            dst_row.copy_from_slice(src_row);
+                        }
+                    }
+                }
+                target.buffer.unmap();
+                before_present();
+                (target.present)(size, &target.bgra);
+                Drawn::Yes
+            }
+        }
     }
 
     pub fn resize(&self, canvas: &mut Canvas, size: u32) {
-        if canvas.config.width != size {
-            (canvas.config.width, canvas.config.height) = (size, size);
-            canvas.surface.configure(&self.device, &canvas.config);
+        let size = size.max(1);
+        match &mut canvas.kind {
+            CanvasKind::Surface { surface, config } => {
+                if config.width != size {
+                    (config.width, config.height) = (size, size);
+                    surface.configure(&self.device, config);
+                }
+            }
+            CanvasKind::Offscreen(target) => {
+                if target.size != size {
+                    let format = target.format;
+                    let bgra = std::mem::take(&mut target.bgra);
+                    let present = std::mem::replace(&mut target.present, Box::new(|_, _| {}));
+                    *target = self.make_offscreen(size, format, bgra, present);
+                }
+            }
         }
     }
 
@@ -433,6 +636,14 @@ fn device_limits_clamp_for_restricted_gles_adapters() {
     assert!(requested.check_limits(&restricted));
     assert_eq!(requested.max_color_attachments, 2);
     assert!(requested.max_uniform_buffer_binding_size >= size_of::<Scene>() as u64);
+}
+
+#[cfg(all(test, target_os = "windows", has_precompiled_dxbc))]
+#[test]
+fn precompiled_dxbc_renders_figure_without_runtime_fxc() {
+    let (mut gpu, _) = Renderer::new(None).expect("DX12/WARP renderer");
+    let pixels = gpu.image(&Figure::dot(), vec2(16.0, 16.0), 2.0, 32).expect("rendered dot");
+    assert!(pixels.iter().any(|&b| b != 0), "precompiled DXBC shader must draw visible pixels");
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

@@ -25,10 +25,13 @@ use winit::{
     window::{Window, WindowAttributes},
 };
 use x11rb::{
-    connection::Connection,
+    connection::{Connection, RequestConnection as _},
     protocol::{
         Event, shape, xfixes, xinput,
-        xproto::{self, AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, KeyButMask, StackMode},
+        xproto::{
+            self, AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, ImageFormat,
+            ImageOrder, KeyButMask, StackMode,
+        },
     },
     resource_manager,
     rust_connection::RustConnection,
@@ -193,6 +196,7 @@ struct X11State {
     screen_width: i32,
     screen_height: i32,
     has_xfixes: bool,
+    net_wm_cm: u32,
     wm_window_type: u32,
     menu_types: [u32; 3],
     desktop_types: [u32; 2],
@@ -218,6 +222,8 @@ fn x11() -> Option<&'static X11State> {
                 .ok()
                 .and_then(|cookie| cookie.reply().ok())
                 .is_some_and(|reply| reply.major_version >= 4);
+            let cm_name = format!("_NET_WM_CM_S{screen_num}");
+            let net_wm_cm = intern_atom(&conn, cm_name.as_bytes());
             let wm_window_type = intern_atom(&conn, b"_NET_WM_WINDOW_TYPE");
             let menu_types = [
                 intern_atom(&conn, b"_NET_WM_WINDOW_TYPE_POPUP_MENU"),
@@ -237,6 +243,7 @@ fn x11() -> Option<&'static X11State> {
                 screen_width,
                 screen_height,
                 has_xfixes,
+                net_wm_cm,
                 wm_window_type,
                 menu_types,
                 desktop_types,
@@ -254,6 +261,231 @@ fn x_window(window: &Window) -> Option<xproto::Window> {
         RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
         _ => None,
     }
+}
+
+/// Whether an X11 compositing manager (KWin, UKUI-KWin, Picom, Mutter, etc.)
+/// owns `_NET_WM_CM_S<screen>` and composites 32-bit ARGB windows smoothly.
+pub fn has_compositor() -> bool {
+    let Some(state) = x11() else { return false };
+    if state.net_wm_cm == 0 {
+        return false;
+    }
+    state
+        .conn
+        .get_selection_owner(state.net_wm_cm)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|r| r.owner != 0)
+}
+
+/// Whether Linux X11 windows should render via `wgpu` offscreen FBO + X11 `PutImage`
+/// (and `SHAPE` bounding mask when uncomposited).
+///
+/// `wgpu-hal`'s EGL/GLES backend selects its `EGLConfig` before any X11 window exists
+/// and frequently mismatches `winit`'s 32-bit ARGB visual (`EGL_BAD_MATCH`), leaving
+/// transparent windows unpainted. Also needed when no X11 compositor is running.
+pub fn needs_x11_present(backend: wgpu::Backend) -> bool {
+    if let Ok(raw) = env::var("PAWCURSOR_X11_PRESENT") {
+        if raw == "1" {
+            return true;
+        }
+        if raw == "0" {
+            return false;
+        }
+    }
+    backend == wgpu::Backend::Gl || !has_compositor()
+}
+
+struct X11Presenter {
+    win: xproto::Window,
+    depth: u8,
+    gc: xproto::Gcontext,
+    last_size: u32,
+    mask_pixmap: Option<xproto::Pixmap>,
+    mask_gc: Option<xproto::Gcontext>,
+    mask_size: u32,
+    opaque_buf: Vec<u8>,
+    mask_buf: Vec<u8>,
+}
+
+impl X11Presenter {
+    fn new(window: &Window) -> Option<Self> {
+        let state = x11()?;
+        let win = x_window(window)?;
+        let depth = state.conn.get_geometry(win).ok()?.reply().ok()?.depth;
+        let gc = state.conn.generate_id().ok()?;
+        state.conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0)).ok()?;
+        let _ = state.conn.flush();
+        Some(Self {
+            win,
+            depth,
+            gc,
+            last_size: 0,
+            mask_pixmap: None,
+            mask_gc: None,
+            mask_size: 0,
+            opaque_buf: Vec::new(),
+            mask_buf: Vec::new(),
+        })
+    }
+
+    fn present(&mut self, size: u32, bgra: &[u8]) {
+        let Some(state) = x11() else { return };
+        let Ok(dim) = u16::try_from(size) else { return };
+        if size == 0 || bgra.len() < (size as usize) * (size as usize) * 4 {
+            return;
+        }
+        if self.last_size != size {
+            let _ = state.conn.configure_window(self.win, &ConfigureWindowAux::new().width(size).height(size));
+            self.last_size = size;
+        }
+        let composited_argb = self.depth == 32 && has_compositor();
+        let pixels: &[u8] = if composited_argb {
+            bgra
+        } else {
+            // Uncomposited X11 ignores pixel alpha: unmultiply visible pixels so
+            // sticker borders stay crisp without dark fringes, and clip transparency
+            // with the X11 SHAPE bounding mask below.
+            self.opaque_buf.resize(bgra.len(), 0);
+            for (dst, src) in self.opaque_buf.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0) {
+                let a = u32::from(src[3]);
+                if a >= 255 {
+                    *dst = *src;
+                } else if a > 24 {
+                    dst[0] = ((u32::from(src[0]) * 255) / a).min(255) as u8;
+                    dst[1] = ((u32::from(src[1]) * 255) / a).min(255) as u8;
+                    dst[2] = ((u32::from(src[2]) * 255) / a).min(255) as u8;
+                    dst[3] = 255;
+                } else {
+                    *dst = [0, 0, 0, 0];
+                }
+            }
+            &self.opaque_buf
+        };
+
+        // Split PutImage into horizontal strips so even giant intro frames never
+        // exceed the X server's maximum request size.
+        let row_bytes = (size as usize) * 4;
+        let max_req = state.conn.maximum_request_bytes().saturating_sub(256).max(row_bytes);
+        let max_rows = (max_req / row_bytes).clamp(1, size as usize);
+        let mut y = 0usize;
+        while y < size as usize {
+            let rows = max_rows.min(size as usize - y);
+            let start = y * row_bytes;
+            let end = start + rows * row_bytes;
+            let _ = state.conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                self.win,
+                self.gc,
+                dim,
+                rows as u16,
+                0,
+                y as i16,
+                0,
+                self.depth,
+                &pixels[start..end],
+            );
+            y += rows;
+        }
+
+        if !composited_argb {
+            self.apply_bounding_shape(state, size, bgra);
+        }
+        let _ = state.conn.flush();
+    }
+
+    fn apply_bounding_shape(&mut self, state: &X11State, size: u32, bgra: &[u8]) {
+        let Ok(dim) = u16::try_from(size) else { return };
+        if self.mask_size != size || self.mask_pixmap.is_none() {
+            if let Some(old) = self.mask_pixmap.take() {
+                let _ = state.conn.free_pixmap(old);
+            }
+            if let Some(old_gc) = self.mask_gc.take() {
+                let _ = state.conn.free_gc(old_gc);
+            }
+            let (Ok(pixmap), Ok(gc)) = (state.conn.generate_id(), state.conn.generate_id()) else { return };
+            if state.conn.create_pixmap(1, pixmap, self.win, dim, dim).is_err() {
+                return;
+            }
+            if state
+                .conn
+                .create_gc(gc, pixmap, &CreateGCAux::new().foreground(1).background(0).graphics_exposures(0))
+                .is_err()
+            {
+                let _ = state.conn.free_pixmap(pixmap);
+                return;
+            }
+            self.mask_pixmap = Some(pixmap);
+            self.mask_gc = Some(gc);
+            self.mask_size = size;
+        }
+        let (Some(pixmap), Some(gc)) = (self.mask_pixmap, self.mask_gc) else { return };
+        let setup = state.conn.setup();
+        let lsb_first = setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST;
+        let pad_bytes = (usize::from(setup.bitmap_format_scanline_pad) / 8).max(1);
+        let stride = pack_shape_mask(size, bgra, lsb_first, pad_bytes, &mut self.mask_buf);
+        let max_req = state.conn.maximum_request_bytes().saturating_sub(256).max(stride);
+        let max_rows = (max_req / stride).clamp(1, size as usize);
+        let mut y = 0usize;
+        while y < size as usize {
+            let rows = max_rows.min(size as usize - y);
+            let start = y * stride;
+            let end = start + rows * stride;
+            let _ = state.conn.put_image(
+                ImageFormat::XY_PIXMAP,
+                pixmap,
+                gc,
+                dim,
+                rows as u16,
+                0,
+                y as i16,
+                0,
+                1,
+                &self.mask_buf[start..end],
+            );
+            y += rows;
+        }
+        let _ = shape::mask(&state.conn, shape::SO::SET, shape::SK::BOUNDING, self.win, 0, 0, pixmap);
+    }
+}
+
+impl Drop for X11Presenter {
+    fn drop(&mut self) {
+        if let Some(state) = x11() {
+            if let Some(pixmap) = self.mask_pixmap.take() {
+                let _ = state.conn.free_pixmap(pixmap);
+            }
+            if let Some(gc) = self.mask_gc.take() {
+                let _ = state.conn.free_gc(gc);
+            }
+            let _ = state.conn.free_gc(self.gc);
+            let _ = state.conn.flush();
+        }
+    }
+}
+
+fn pack_shape_mask(size: u32, bgra: &[u8], lsb_first: bool, pad_bytes: usize, out: &mut Vec<u8>) -> usize {
+    let dim = size as usize;
+    let raw_row_bytes = dim.div_ceil(8);
+    let stride = raw_row_bytes.next_multiple_of(pad_bytes.max(1));
+    out.clear();
+    out.resize(stride * dim, 0);
+    for y in 0..dim {
+        let row_src = &bgra[y * dim * 4..(y + 1) * dim * 4];
+        let row_dst = &mut out[y * stride..(y + 1) * stride];
+        for (x, px) in row_src.as_chunks::<4>().0.iter().enumerate() {
+            if px[3] > 24 {
+                let bit = if lsb_first { 1u8 << (x & 7) } else { 0x80u8 >> (x & 7) };
+                row_dst[x >> 3] |= bit;
+            }
+        }
+    }
+    stride
+}
+
+pub fn x11_presenter(window: &Window) -> Option<cat_cursor::render::FramePresenter> {
+    let mut presenter = X11Presenter::new(window)?;
+    Some(Box::new(move |size, bgra| presenter.present(size, bgra)))
 }
 
 fn apply_click_through(state: &X11State, win: xproto::Window) {
@@ -755,5 +987,27 @@ mod tests {
         assert!(entry.contains("[Desktop Entry]"));
         assert!(entry.contains("Exec=\"/home/user/Apps/Paw\\\"Cursor\\$1.AppImage\""));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[test]
+    fn packs_1bit_shape_mask_for_lsb_and_msb_bit_orders() {
+        let mut bgra = vec![0u8; 4 * 4 * 4];
+        // Row 0: pixels 0 and 2 opaque; row 1: pixel 3 opaque.
+        bgra[3] = 255;
+        bgra[2 * 4 + 3] = 200;
+        bgra[(4 + 3) * 4 + 3] = 128;
+        bgra[(2 * 4) * 4 + 3] = 20; // below threshold -> clipped
+
+        let mut buf = Vec::new();
+        let stride = pack_shape_mask(4, &bgra, true, 4, &mut buf);
+        assert_eq!(stride, 4);
+        assert_eq!(buf[0], 0b0000_0101);
+        assert_eq!(buf[4], 0b0000_1000);
+        assert_eq!(buf[8], 0);
+
+        let stride_msb = pack_shape_mask(4, &bgra, false, 4, &mut buf);
+        assert_eq!(stride_msb, 4);
+        assert_eq!(buf[0], 0b1010_0000);
+        assert_eq!(buf[4], 0b0001_0000);
     }
 }
