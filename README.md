@@ -1,9 +1,9 @@
 # PawCursor（爪爪光标）
 
 > [!IMPORTANT]
-> **致谢与声明**：本项目的核心创意、小猫外观风格与交互动作灵感均源自原作者的作品 **[cat-cursor-xi.vercel.app](https://cat-cursor-xi.vercel.app/)**，在此向原作者致以诚挚感谢！
+> **致谢与声明**：本项目的核心创意、小猫外观风格与交互动作灵感均源自原作者的作品 **[www.catcursor.space](https://www.catcursor.space)**，在此向原作者致以诚挚感谢！
 >
-> 本仓库仅为重新实现的个人原型项目。如果你喜欢这只小猫，**强烈建议前往 [cat-cursor-xi.vercel.app](https://cat-cursor-xi.vercel.app/) 付费支持原作者**，鼓励优秀的原创设计与开发。
+> 本仓库仅为重新实现的个人原型项目。如果你喜欢这只小猫，**强烈建议前往 [www.catcursor.space](https://www.catcursor.space) 付费支持原作者**，鼓励优秀的原创设计与开发。
 
 一只代替鼠标箭头的小猫，支持 macOS、Windows 10/11 和 Linux（X11 / Xorg）。目前是原型。
 
@@ -158,6 +158,14 @@ cargo run --example sheet -- --nest-styles target/nest_styles.png             # 
 - **完整支持 X11 / Xorg 会话**（Ubuntu / Debian / Fedora / Arch / Mint / KDE Plasma X11 / XFCE 等）：支持透明置顶穿透覆盖层、XInput2 全局点击与滚轮、XFixes 智能隐藏箭头与忙碌检测、PipeWire / PulseAudio 音量反馈与音效，以及零 GTK 依赖的纯 Rust StatusNotifierItem 系统托盘。
 - **Wayland 提示**：Wayland 的安全隔离不允许普通应用全局读取鼠标坐标或隐藏系统光标，若在 Wayland 下通过 XWayland 启动，部分跨窗口交互会受限。建议在登录界面切换为 X11 / Xorg 会话以获得完整体验（`--check`、`--simulate`、`--preview`、`--install` 等命令行工具在任意会话均可使用）。
 
+## Windows 登录时提示「无法验证发布者」
+
+Windows 版是独立的 `.exe`。托盘勾选「开机自启动」后，PawCursor 会在当前用户的启动项中登记这个文件。如果文件带有 Internet 下载标记，Windows 登录时可能仍会等待你确认。开启自启时，PawCursor 会检测该标记并询问是否打开文件属性，不会自动解除锁定。
+
+1. 确认文件来自 [PawCursor 官方发布页](https://github.com/Mars-Sea/PawCursor/releases)，在 PowerShell 中运行 `Get-FileHash -Algorithm SHA256 -LiteralPath 'D:\软件\PawCursor-windows-x86_64.exe'`（换成实际路径），与同版本 `SHA256SUMS.txt` 对应文件的值核对。来源不明或校验不符时，请勿运行。
+2. 核对无误后，在「打开文件 - 安全警告」中取消勾选「打开此文件前总是询问」，再点「运行」。也可以右键该文件，打开「属性 → 常规」，勾选「解除锁定」并点「应用」。只需处理这个文件。
+3. 确认托盘「开机自启动」已勾选，在 Windows「设置 → 应用 → 启动」中确认 PawCursor 已启用，再注销并重新登录验证。手动下载新版替换后，若再次出现提示，请重新核对新文件。
+
 ## Windows 验证清单
 
 透明显示和退出后恢复箭头已在 Windows 11 上确认过。下面这些还没有：
@@ -172,14 +180,15 @@ cargo run --example sheet -- --nest-styles target/nest_styles.png             # 
 8. 在任务管理器里结束主进程：箭头恢复。如果没有恢复，再启动并正常退出一次即可。
 9. 在缩放比例不同的两块屏幕之间移动：猫和小圆点的大小、位置正确。
 10. 睡眠唤醒、锁屏和解锁之后：猫仍然正常。
+11. 使用带 Internet 下载标记的便携版开启自启，选择「否」后标记保留。关闭再开启自启，选择「是」能打开当前文件的属性。手动解除锁定后再次开启自启不再弹窗，注销再登录能自动启动。
 
 猫不能显示在系统通知上面：Windows 把通知放在普通程序够不到的一层。要做到这一点，程序需要签名、安装到 Program Files，并申请 UIAccess 权限。
 
 ## 外观与来源
 
-猫的样子和动作源自原作者 **[cat-cursor-xi.vercel.app](https://cat-cursor-xi.vercel.app/)** 的创意，并同时参考了 [brocketdesign/cat-cursor](https://github.com/brocketdesign/cat-cursor) 的做法重新实现：关节弹簧、挤压拉伸、逐个关键帧设计的动作、边走边追上指针再回头看向用户。代码、颜色、形状都是自己写的，没有复制它们的代码、图片或声音。
+猫的样子和动作源自原作者 **[www.catcursor.space](https://www.catcursor.space)** 的创意，并同时参考了 [brocketdesign/cat-cursor](https://github.com/brocketdesign/cat-cursor) 的做法重新实现：关节弹簧、挤压拉伸、逐个关键帧设计的动作、边走边追上指针再回头看向用户。代码、颜色、形状都是自己写的，没有复制它们的代码、图片或声音。
 
-两个来源都没有写明许可证。自己用没有问题；公开或商用之前，建议先取得原作者同意，或者把外观换成自己的设计。如果你喜欢这个创意，欢迎前往 [cat-cursor-xi.vercel.app](https://cat-cursor-xi.vercel.app/) 付费支持原作者。
+两个来源都没有写明许可证。自己用没有问题；公开或商用之前，建议先取得原作者同意，或者把外观换成自己的设计。如果你喜欢这个创意，欢迎前往 [www.catcursor.space](https://www.catcursor.space) 付费支持原作者。
 
 ## 许可证
 

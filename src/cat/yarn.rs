@@ -162,6 +162,8 @@ impl Cat {
             || input.scroll.abs() > 1e-3
             || input.shake.is_some();
         let can_chase = self.nest == NestMode::Active
+            && !self.stays()
+            && !self.on_edge()
             && self.ball < 0.1
             && self.dizzy < 0.1
             && self.fall < 0.1

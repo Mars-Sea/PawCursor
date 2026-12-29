@@ -243,7 +243,7 @@ pub fn pack_scene(figure: &Figure, origin: Vec2, unit: f32, width_px: f32, heigh
     scene.fur = [figure.fur[0], figure.fur[1], figure.fur[2], figure.outline_w];
     scene.line = [figure.line[0], figure.line[1], figure.line[2], figure.pads.len().min(4) as f32];
     scene.ears = [figure.ear_tips[0].x, figure.ear_tips[0].y, figure.ear_tips[1].x, figure.ear_tips[1].y];
-    scene.bounds = figure.bounds();
+    scene.bounds = figure.compute_bounds(cfg!(all(feature = "desktop", target_os = "macos")));
     let flags = [figure.tinted, figure.extras];
     let flags: u32 = flags.iter().enumerate().map(|(i, &on)| u32::from(on) << i).sum();
     scene.screen = [1.0 / width_px.max(1.0), 1.0 / height_px.max(1.0), figure.ball, flags as f32];
@@ -312,6 +312,10 @@ struct CatSpace {
     roll: f32,
     pivot_y: f32,
     lift_y: f32,
+    /// Rotation in the camera-vertical `(world_x, world_z)` plane for outer screen walls & ceiling.
+    surface_tilt: f32,
+    /// Post-tilt world `+Z` screen-up lift (keeps inverted ceiling paws flush on the top bezel).
+    surface_lift: f32,
 }
 
 impl CatSpace {
@@ -329,7 +333,15 @@ impl CatSpace {
             roll: pose.root_roll + barrel,
             pivot_y: 22.0,
             lift_y,
+            surface_tilt: 0.0,
+            surface_lift: 0.0,
         }
+    }
+
+    fn with_surface(mut self, tilt: f32, lift: f32) -> Self {
+        self.surface_tilt = tilt;
+        self.surface_lift = lift;
+        self
     }
 
     fn point(&self, local: Vec3) -> Vec3 {
@@ -344,7 +356,13 @@ impl CatSpace {
         }
         q.y += self.lift_y;
         let g = self.fwd * q.z + self.left * q.x;
-        vec3(g.x, g.y, q.y)
+        let (mut wx, wy, mut wz) = (g.x, g.y, q.y);
+        if self.surface_tilt.abs() > 1e-4 {
+            let (s, c) = self.surface_tilt.sin_cos();
+            (wx, wz) = (wx * c + wz * s, -wx * s + wz * c);
+        }
+        wz += self.surface_lift;
+        vec3(wx, wy, wz)
     }
 
     fn dir(&self, local_dir: Vec3) -> Vec3 {
@@ -356,7 +374,12 @@ impl CatSpace {
             q = rot_z(q, self.roll);
         }
         let g = self.fwd * q.z + self.left * q.x;
-        vec3(g.x, g.y, q.y).normalize_or_zero()
+        let (mut wx, wy, mut wz) = (g.x, g.y, q.y);
+        if self.surface_tilt.abs() > 1e-4 {
+            let (s, c) = self.surface_tilt.sin_cos();
+            (wx, wz) = (wx * c + wz * s, -wx * s + wz * c);
+        }
+        vec3(wx, wy, wz).normalize_or_zero()
     }
 
     fn seen(&self, local: Vec3) -> Vec3 {
@@ -850,6 +873,7 @@ impl Figure {
             let lift = if cat.fall > 0.0 { -low * cat.fall } else { (-low * over).max(0.0) };
             space = CatSpace::new(facing, &pose, rolled, barrel, lift);
         }
+        space = space.with_surface(cat.edge_tilt(), cat.edge_lift());
 
         let mut fig = Figure {
             prims: Vec::with_capacity(MAX_PRIMS),
@@ -910,7 +934,7 @@ impl Figure {
         fig.ears(&head, rig, &pose, cat.ball);
 
         // 4. Four continuous 2-bone IK legs (root->knee, knee->paw, paw->toe capsules).
-        let grounded = cat.ball.max(cat.fall).max(tumbling) < 0.1;
+        let grounded = cat.ball.max(cat.fall).max(tumbling) < 0.1 && cat.edge_shadow_fade() > 0.5;
         let leg_beziers = fig.legs(rig, &space, &pose, up_blend, grounded);
 
         // 5. 12 continuous tapered tail capsules (silky ribbon taper, zero bead bumps!).
@@ -2356,6 +2380,11 @@ impl Figure {
     /// Conservative 2D bounding box `(min_x, min_y, max_x, max_y)` in cat units
     /// covering every primitive (with outline + drop shadow halo), ground shadow, paw pad, and stroke.
     pub fn bounds(&self) -> [f32; 4] {
+        // Preview fitting uses the original margins to frame the pet.
+        self.compute_bounds(false)
+    }
+
+    fn compute_bounds(&self, trim_ellipsoids: bool) -> [f32; 4] {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -2380,7 +2409,9 @@ impl Figure {
                     );
                 }
                 1 => {
-                    let r = pr.a[3] + pad;
+                    // make_ellipsoid includes a margin. Both the distance and
+                    // depth functions in figure.wgsl reject samples beyond it.
+                    let r = if trim_ellipsoids { pr.a[3] } else { pr.a[3] + pad };
                     expand(pr.a[0] - r, pr.a[1] - r, pr.a[0] + r, pr.a[1] + r);
                 }
                 _ => {
@@ -2436,7 +2467,7 @@ impl Figure {
 
 /// How dark the ground under `cat` is.
 fn shadow_alpha(cat: &Cat) -> f32 {
-    0.14 * cat.pose.shadow_alpha.max(0.0) * if cat.is_settled_in_nest() { 0.45 } else { 1.0 }
+    0.14 * cat.pose.shadow_alpha.max(0.0) * cat.edge_shadow_fade() * if cat.is_settled_in_nest() { 0.45 } else { 1.0 }
 }
 
 fn shade(c: Color, f: f32) -> Color {
@@ -2710,6 +2741,20 @@ mod tests {
     use std::{fs, path::Path, sync::Arc};
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn ellipsoid_draw_bounds_preserve_preview_framing() {
+        let head = make_ellipsoid(Vec3::ZERO, [Vec3::X, Vec3::Y, Vec3::Z], Vec3::splat(20.), Part::Skull);
+        let fig = Figure { prims: vec![head], outline_w: 2., ..Figure::default() };
+        let tight = [-34., -34., 34., 34.];
+        assert_eq!(fig.compute_bounds(true), tight);
+        assert_eq!(fig.bounds(), [-50., -50., 50., 50.]);
+        let scene = pack_scene(&fig, ANCHOR, 1., 196., 196.);
+        assert_eq!(
+            scene.bounds,
+            if cfg!(all(feature = "desktop", target_os = "macos")) { tight } else { fig.bounds() }
+        );
+    }
 
     fn assert_valid(fig: &Figure, label: &str) {
         assert!(!fig.prims.is_empty(), "{label}: no primitives");

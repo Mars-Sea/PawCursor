@@ -442,6 +442,57 @@ pub enum Gait {
     Glide,
 }
 
+/// How a pet behaves along an outer left or right screen bezel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallMode {
+    /// Climbs vertically up and down the bezel like a tree trunk.
+    Climb,
+    /// Squishes/adheres against the vertical edge and slides along it.
+    Cling,
+    /// Hovers or flutters upright beside the edge without latching.
+    Hover,
+    /// Stays upright inside the screen margin without climbing.
+    None,
+}
+
+/// How a pet behaves along an outer top screen bezel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CeilingMode {
+    /// Inverted four-limb crawl along the top bezel (cats, lizards).
+    Crawl,
+    /// Two-handed / front-paw monkey-bar hang and swing along the top bezel (monkeys, sloths).
+    Hang,
+    /// Adheres flat against the top bezel and slides along it (slimes, soft bodies).
+    Cling,
+    /// Hovers upright beneath the top edge (birds, floating spirits).
+    Hover,
+    /// Stays upright beneath the top margin without latching.
+    None,
+}
+
+/// What a pet does when the pointer stays still while latched on a wall or ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeIdle {
+    /// Releases grip after `edge_drop_after` seconds and hops back onto desktop ground.
+    Drop,
+    /// Remains latched on the wall or ceiling indefinitely.
+    Stay,
+    /// Gently hovers in place beside the edge.
+    Hover,
+}
+
+/// Effective edge-surface habits after applying morphology + gait defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedEdgeHabits {
+    pub wall: WallMode,
+    pub ceiling: CeilingMode,
+    pub idle: EdgeIdle,
+    pub drop_after: f32,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Habits {
@@ -450,11 +501,25 @@ pub struct Habits {
     pub lie_after: f32,
     pub sleep_after: f32,
     pub gait: Gait,
+    pub wall: Option<WallMode>,
+    pub ceiling: Option<CeilingMode>,
+    pub edge_idle: Option<EdgeIdle>,
+    /// Seconds before an `EdgeIdle::Drop` pet lets go of a wall or ceiling while still.
+    pub edge_drop_after: f32,
 }
 
 impl Default for Habits {
     fn default() -> Self {
-        Habits { sit_after: 6.0, lie_after: 13.0, sleep_after: 40.0, gait: Gait::Step }
+        Habits {
+            sit_after: 6.0,
+            lie_after: 13.0,
+            sleep_after: 40.0,
+            gait: Gait::Step,
+            wall: None,
+            ceiling: None,
+            edge_idle: None,
+            edge_drop_after: 5.5,
+        }
     }
 }
 
@@ -1207,6 +1272,35 @@ impl Default for Manner {
 }
 
 impl Manner {
+    /// Resolves effective screen-edge habits, falling back cleanly from explicit
+    /// `pet.toml` settings to physical defaults derived from `morphology` + `gait`.
+    pub fn edge_habits(&self) -> ResolvedEdgeHabits {
+        let (default_wall, default_ceiling, default_idle) =
+            if self.morphology == Morphology::Avian || matches!(self.habits.gait, Gait::Float | Gait::Glide) {
+                (WallMode::Hover, CeilingMode::Hover, EdgeIdle::Hover)
+            } else if self.morphology == Morphology::Blob {
+                (WallMode::Cling, CeilingMode::Cling, EdgeIdle::Stay)
+            } else if self.morphology == Morphology::Quadruped && self.habits.gait == Gait::Step {
+                (WallMode::Climb, CeilingMode::Crawl, EdgeIdle::Stay)
+            } else {
+                // Hopping quadrupeds (rabbits) and upright bipeds (penguins) default conservatively
+                // to grounded anti-clipping unless their pet.toml explicitly opts into climb/hang.
+                (WallMode::None, CeilingMode::None, EdgeIdle::Stay)
+            };
+        let wall = self.habits.wall.unwrap_or(default_wall);
+        let ceiling = self.habits.ceiling.unwrap_or(default_ceiling);
+        let idle = self.habits.edge_idle.unwrap_or(
+            if matches!(wall, WallMode::Hover) && matches!(ceiling, CeilingMode::Hover) {
+                EdgeIdle::Hover
+            } else if matches!(wall, WallMode::Cling) || matches!(ceiling, CeilingMode::Cling) {
+                EdgeIdle::Stay
+            } else {
+                default_idle
+            },
+        );
+        ResolvedEdgeHabits { wall, ceiling, idle, drop_after: self.habits.edge_drop_after }
+    }
+
     pub fn response(&self, on: Trigger) -> Response {
         self.responses.get(&on).copied().unwrap_or_else(|| {
             if self.actions.iter().any(|a| a.on == on) { Response::Replace } else { Response::Inherit }
@@ -1506,6 +1600,7 @@ fn check_manner(file: &File, bad: &mut Problems) {
 fn check_habits(habits: &Habits, bad: &mut Problems) {
     bad.range("habits.sit_after", habits.sit_after, 1.0, 3600.0);
     bad.range("habits.sleep_after", habits.sleep_after, 1.0, 7200.0);
+    bad.range("habits.edge_drop_after", habits.edge_drop_after, 0.5, 60.0);
     if !(habits.sit_after < habits.lie_after && habits.lie_after < habits.sleep_after) {
         bad.add("habits: sit_after has to be less than lie_after, and that less than sleep_after");
     }

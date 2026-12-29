@@ -1019,6 +1019,10 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *PawCursor-wind
     #[test]
     fn locates_macos_app_bundle_from_executable_path() {
         assert_eq!(
+            macos_app_bundle_from_exe(Path::new("/Applications/PawCursor.app/Contents/MacOS/PawCursor")),
+            Some(PathBuf::from("/Applications/PawCursor.app"))
+        );
+        assert_eq!(
             macos_app_bundle_from_exe(Path::new("/Applications/PawCursor.app/Contents/MacOS/cat-cursor")),
             Some(PathBuf::from("/Applications/PawCursor.app"))
         );

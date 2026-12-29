@@ -19,6 +19,8 @@ ARCH_LABEL="$2"
 OUT_DIR="$3"
 VERSION="${4:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)}"
 DEB_VERSION="${VERSION#v}"
+MAX_GLIBC_VERSION="${MAX_GLIBC_VERSION:-2.28}"
+SKIP_APPIMAGE="${SKIP_APPIMAGE:-0}"
 
 ICON_PNG="$ROOT/assets/icon/pawcursor-256.png"
 ICON_SVG="$ROOT/web/public/favicon.svg"
@@ -30,6 +32,36 @@ fi
 if [ ! -f "$ICON_PNG" ]; then
   echo "ERROR: Linux icon not found: $ICON_PNG" >&2
   exit 1
+fi
+
+check_max_glibc() {
+  local bin="$1"
+  local max_allowed="$2"
+  local versions=""
+  if command -v readelf >/dev/null 2>&1; then
+    versions="$(readelf -V "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV || true)"
+  elif command -v objdump >/dev/null 2>&1; then
+    versions="$(objdump -T "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV || true)"
+  else
+    echo "WARNING: neither readelf nor objdump found; skipping GLIBC symbol check" >&2
+    return 0
+  fi
+  if [ -z "$versions" ]; then
+    return 0
+  fi
+  local highest
+  highest="$(printf '%s\n' "$versions" | tail -n 1)"
+  echo "Detected max GLIBC requirement in $(basename "$bin"): GLIBC_${highest} (limit: GLIBC_${max_allowed})"
+  if [ "$(printf '%s\n%s\n' "$max_allowed" "$highest" | sort -V | tail -n 1)" != "$max_allowed" ]; then
+    echo "ERROR: $bin requires GLIBC_${highest}, exceeding limit GLIBC_${max_allowed}!" >&2
+    echo "All required GLIBC versions:" >&2
+    printf '  GLIBC_%s\n' $versions >&2
+    exit 1
+  fi
+}
+
+if [ -n "$MAX_GLIBC_VERSION" ] && [ "$MAX_GLIBC_VERSION" != "none" ]; then
+  check_max_glibc "$BIN_PATH" "$MAX_GLIBC_VERSION"
 fi
 
 case "$ARCH_LABEL" in
@@ -84,6 +116,10 @@ EOF
 chmod 0644 "$DEB_STAGE/usr/share/applications/pawcursor.desktop"
 
 INSTALLED_KB="$(du -sk "$DEB_STAGE/usr" | awk '{print $1}')"
+LIBC_DEP="libc6"
+if [ -n "$MAX_GLIBC_VERSION" ] && [ "$MAX_GLIBC_VERSION" != "none" ]; then
+  LIBC_DEP="libc6 (>= ${MAX_GLIBC_VERSION})"
+fi
 cat > "$DEB_STAGE/DEBIAN/control" <<EOF
 Package: pawcursor
 Version: ${DEB_VERSION}
@@ -92,8 +128,8 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: PawCursor <https://github.com/Mars-Sea/PawCursor>
-Depends: libc6, libx11-6
-Recommends: xdg-utils, pulseaudio-utils | pipewire-bin, xclip | xsel
+Depends: ${LIBC_DEP}, libx11-6
+Recommends: xdg-utils, pulseaudio-utils | pipewire-bin, xclip | xsel, libvulkan1 | libegl1, libgles2
 Homepage: https://github.com/Mars-Sea/PawCursor
 Description: Living desktop pet companion that replaces your mouse arrow
  PawCursor follows your pointer, reacts to clicks, drags, scroll, shake,
@@ -103,8 +139,13 @@ EOF
 chmod 0644 "$DEB_STAGE/DEBIAN/control"
 
 DEB_OUT="$OUT_DIR/PawCursor-linux-${ARCH_LABEL}.deb"
-dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DEB_OUT"
+# Use xz instead of Ubuntu 22.04+'s default zstd so older dpkg (Kylin V10, UOS, Debian 10/11) installs cleanly.
+dpkg-deb -Zxz --root-owner-group --build "$DEB_STAGE" "$DEB_OUT"
 echo "Built $DEB_OUT"
+
+if [ "$SKIP_APPIMAGE" = "1" ]; then
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Build portable AppImage (.AppImage)

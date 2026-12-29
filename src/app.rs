@@ -10,7 +10,7 @@ use crate::{
     update::{self, UpdateEvent, Updater},
 };
 use cat_cursor::{
-    cat::{Activity, Cat, Input},
+    cat::{Activity, Cat, Input, ScreenBounds},
     figure::{ANCHOR, Figure, HALF_SIZE},
     pet::{Cue, Pet},
     render::{Canvas, Drawn, Renderer, unmultiply},
@@ -28,8 +28,20 @@ use winit::{
     dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents},
-    window::{Window, WindowAttributes, WindowId, WindowLevel},
+    window::{CursorIcon, Window, WindowAttributes, WindowId, WindowLevel},
 };
+
+// Only the opt-in desktop tracer reads a clock here.
+macro_rules! measured {
+    ($index:ident, $work:expr) => {{
+        #[cfg(feature = "perf")]
+        let before = Instant::now();
+        let result = $work;
+        #[cfg(feature = "perf")]
+        crate::perf::elapsed(crate::perf::Part::$index, before);
+        result
+    }};
+}
 
 /// Points a cat unit takes at a size of 100 % (matches the previous 60 % scale).
 const UNIT: f64 = 0.9;
@@ -44,6 +56,8 @@ const MENU_SCALE: f64 = 0.58;
 const MENU_CHECK: Duration = Duration::from_millis(16);
 /// How often to check whether a fullscreen movie or game is active.
 const FULLSCREEN_CHECK: Duration = Duration::from_millis(350);
+/// How often to refresh the cached monitor layout for multi-monitor outer-edge detection.
+const MONITOR_CHECK: Duration = Duration::from_millis(500);
 /// Other topmost windows, such as tooltips, come up over the cat.
 const ON_TOP_CHECK: Duration = Duration::from_millis(250);
 
@@ -98,6 +112,7 @@ impl Options {
             swipe_to_nest: saved.swipe_to_nest,
             hide_on_fullscreen: saved.hide_on_fullscreen,
             startup_animation: saved.startup_animation,
+            nest_pos: saved.nest_pos,
         }
     }
 }
@@ -163,22 +178,41 @@ impl Stage {
         let origin = (exact - corner).as_vec2() + anchor * (stage_unit * pixels) as f32;
         let next_corner = corner / pixels;
         let moved_window = self.last_corner != Some(next_corner);
-        let window = &self.window;
+
+        #[cfg(feature = "perf")]
+        let before = Instant::now();
         let drawn = renderer.draw(&mut self.canvas, figure, origin, (draw_unit * pixels) as f32, || {
             if moved_window {
-                window.set_outer_position(desktop(next_corner));
+                Self::position(&self.window, next_corner, self.half);
             }
         });
+        #[cfg(feature = "perf")]
+        {
+            crate::perf::elapsed(crate::perf::Part::Draw, before);
+            let stage = match self.half {
+                HALF_SIZE => 0,
+                NEST_HALF_SIZE => 1,
+                TOY_HALF_SIZE => 2,
+                _ => 3,
+            };
+            crate::perf::draw(stage, drawn == Drawn::Yes);
+        }
         if drawn == Drawn::Yes && moved_window {
             self.last_corner = Some(next_corner);
         }
         drawn
     }
 
+    fn position(window: &Window, corner: DVec2, _half: f32) {
+        measured!(Move, window.set_outer_position(desktop(corner)));
+        #[cfg(feature = "perf")]
+        crate::perf::moved(_half == HALF_SIZE);
+    }
+
     fn move_to(&mut self, next_corner: DVec2) {
         if self.last_corner != Some(next_corner) {
             self.last_corner = Some(next_corner);
-            self.window.set_outer_position(desktop(next_corner));
+            Self::position(&self.window, next_corner, self.half);
         }
     }
 
@@ -208,37 +242,109 @@ fn desktop(at: DVec2) -> Position {
     }
 }
 
+fn monitor_rect(m: &winit::monitor::MonitorHandle) -> (DVec2, DVec2) {
+    if cfg!(target_os = "macos") {
+        let sf = m.scale_factor();
+        let pos = m.position().to_logical::<f64>(sf);
+        let size = m.size().to_logical::<f64>(sf);
+        (dvec2(pos.x, pos.y), dvec2(size.width, size.height))
+    } else {
+        let pos = m.position();
+        let size = m.size();
+        (dvec2(f64::from(pos.x), f64::from(pos.y)), dvec2(f64::from(size.width), f64::from(size.height)))
+    }
+}
+
+fn all_monitor_rects(window: &Window) -> Vec<(DVec2, DVec2)> {
+    let mut rects: Vec<_> = window.available_monitors().map(|m| monitor_rect(&m)).collect();
+    if rects.is_empty()
+        && let Some(m) = window.current_monitor().or_else(|| window.primary_monitor())
+    {
+        rects.push(monitor_rect(&m));
+    }
+    rects
+}
+
 /// Returns the active display's `(origin, size)` in desktop coordinates.
 fn display_rect(window: &Window, pointer: DVec2) -> (DVec2, DVec2) {
-    let rect_of = |m: &winit::monitor::MonitorHandle| -> (DVec2, DVec2) {
-        if cfg!(target_os = "macos") {
-            let sf = m.scale_factor();
-            let pos = m.position().to_logical::<f64>(sf);
-            let size = m.size().to_logical::<f64>(sf);
-            (dvec2(pos.x, pos.y), dvec2(size.width, size.height))
-        } else {
-            let pos = m.position();
-            let size = m.size();
-            (dvec2(f64::from(pos.x), f64::from(pos.y)), dvec2(f64::from(size.width), f64::from(size.height)))
-        }
-    };
     let chosen = window
         .available_monitors()
         .find(|m| {
-            let (p, s) = rect_of(m);
+            let (p, s) = monitor_rect(m);
             pointer.x >= p.x && pointer.x < p.x + s.x && pointer.y >= p.y && pointer.y < p.y + s.y
         })
         .or_else(|| window.current_monitor())
         .or_else(|| window.primary_monitor());
-    chosen.map_or((dvec2(0.0, 0.0), dvec2(1440.0, 900.0)), |m| rect_of(&m))
+    chosen.map_or((dvec2(0.0, 0.0), dvec2(1440.0, 900.0)), |m| monitor_rect(&m))
 }
 
-/// Finds a cozy bottom-right corner spot on the active display (above macOS Dock / Windows taskbar).
-fn nest_corner(window: &Window, pointer: DVec2, unit: f64, scale: f64) -> DVec2 {
-    let (pos, size) = display_rect(window, pointer);
+/// Safe desktop bounds for placing/dragging the cat bed on a given display rect.
+fn nest_drag_bounds(pos: DVec2, size: DVec2, unit: f64, scale: f64) -> (DVec2, DVec2) {
+    let pad_x = 56.0 * unit;
+    let min_y = 42.0 * unit + 28.0 * scale;
+    let pad_bottom = 34.0 * unit + 16.0 * scale;
+    let min = dvec2(pos.x + pad_x, pos.y + min_y);
+    let max = dvec2(pos.x + size.x - pad_x, pos.y + size.y - pad_bottom);
+    if max.x < min.x || max.y < min.y {
+        let mid = pos + size * 0.5;
+        (mid, mid)
+    } else {
+        (min, max)
+    }
+}
+
+fn clamp_nest_to_rect(at: DVec2, pos: DVec2, size: DVec2, unit: f64, scale: f64) -> DVec2 {
+    let (min, max) = nest_drag_bounds(pos, size, unit, scale);
+    dvec2(at.x.clamp(min.x, max.x), at.y.clamp(min.y, max.y))
+}
+
+fn normalize_nest_pos(at: DVec2, pos: DVec2, size: DVec2, unit: f64, scale: f64) -> (u16, u16) {
+    let (min, max) = nest_drag_bounds(pos, size, unit, scale);
+    let span = max - min;
+    let fx = if span.x > 1.0 { ((at.x - min.x) / span.x).clamp(0.0, 1.0) } else { 1.0 };
+    let fy = if span.y > 1.0 { ((at.y - min.y) / span.y).clamp(0.0, 1.0) } else { 1.0 };
+    ((fx * 1000.0).round() as u16, (fy * 1000.0).round() as u16)
+}
+
+fn rect_for_point(monitors: &[(DVec2, DVec2)], window: &Window, at: DVec2) -> (DVec2, DVec2) {
+    monitors
+        .iter()
+        .copied()
+        .find(|(p, s)| at.x >= p.x && at.x < p.x + s.x && at.y >= p.y && at.y < p.y + s.y)
+        .unwrap_or_else(|| display_rect(window, at))
+}
+
+/// Finds the cat bed's resting position on the active display, honoring any custom
+/// user-dragged position or falling back to the cozy bottom-right corner.
+fn nest_position(
+    monitors: &[(DVec2, DVec2)],
+    window: &Window,
+    pointer: DVec2,
+    unit: f64,
+    scale: f64,
+    saved: Option<(u16, u16)>,
+) -> DVec2 {
+    let (pos, size) = rect_for_point(monitors, window, pointer);
+    if let Some((px, py)) = saved {
+        let (min, max) = nest_drag_bounds(pos, size, unit, scale);
+        return dvec2(
+            min.x + (max.x - min.x) * (f64::from(px.min(1000)) / 1000.0),
+            min.y + (max.y - min.y) * (f64::from(py.min(1000)) / 1000.0),
+        );
+    }
     let right = pos.x + size.x;
     let bottom = pos.y + size.y;
     dvec2(right - 68.0 * unit, bottom - 38.0 * unit - 56.0 * scale)
+}
+
+/// Whether `pointer` hovers the draggable oval area of the cat bed (and sleeping pet).
+fn pointer_over_nest(pointer: DVec2, nest_screen: DVec2, unit: f64) -> bool {
+    let center = nest_screen - dvec2(0.0, 8.0 * unit);
+    let rx = (56.0 * unit).max(1.0);
+    let ry = (38.0 * unit).max(1.0);
+    let dx = (pointer.x - center.x) / rx;
+    let dy = (pointer.y - center.y) / ry;
+    dx * dx + dy * dy <= 1.0
 }
 
 /// Playable bounds (in cat-unit screen coordinates) for the standalone interactive toy.
@@ -279,6 +385,11 @@ struct Scene {
     nest_screen: DVec2,
     nest_open: f32,
     nest_drawn: Option<(f32, u32, DVec2)>,
+    /// Active drag state `(pointer_to_nest_offset, start_nest_screen)` while dragging the bed.
+    nest_drag: Option<(DVec2, DVec2)>,
+    /// Whether `nest_stage` currently intercepts cursor hits for dragging, and its grab cursor state.
+    nest_hittest: bool,
+    nest_grabbing: bool,
     /// Last rendered toy state `(pos, height, angle, opacity, side)` to skip idle redraws.
     toy_drawn: Option<(DVec2, f32, f32, f32, u32)>,
     toy_below_cat: bool,
@@ -291,6 +402,8 @@ struct Scene {
     last_buttons: [bool; 3],
     cursor_checked: Instant,
     on_top_checked: Instant,
+    monitors: Vec<(DVec2, DVec2)>,
+    monitors_checked: Instant,
     drawn: Instant,
     refresh: f64,
 }
@@ -324,6 +437,12 @@ impl App {
         }
         let saved = Settings::load();
         let settings = options.over(&saved);
+        #[cfg(feature = "perf")]
+        let settings = {
+            let mut settings = settings;
+            crate::perf::setup(&options, &mut settings, now)?;
+            settings
+        };
         let pet = match pets::open(&settings.pet) {
             Err(e) if options.pet.is_some() => return Err(e),
             Err(_) => pets::open(settings::PET)?,
@@ -353,6 +472,8 @@ impl App {
         if let Some(failure) = self.failure.take() {
             return Err(failure);
         }
+        #[cfg(feature = "perf")]
+        crate::perf::finish()?;
         if self.options.demo && !self.gaps.is_empty() {
             self.gaps.sort_by(f64::total_cmp);
             let at = |share: f64| self.gaps[((self.gaps.len() - 1) as f64 * share) as usize] * 1000.0;
@@ -371,7 +492,8 @@ impl App {
         // The platform asks for just what it needs of them.
         target.listen_device_events(DeviceEvents::Never);
         let cat_window = Stage::window(target, "PawCursor")?;
-        let (mut renderer, surface) = Renderer::new(Some(cat_window.clone().into()))?;
+        let (mut renderer, surface) =
+            Renderer::new_with_display(Some(Box::new(cat_window.clone())), Some(cat_window.clone().into()))?;
         let surface = surface.ok_or("no surface")?;
         let canvas = renderer.canvas(surface, 64)?;
         let cat_stage = Stage { window: cat_window, canvas, half: HALF_SIZE, shown: false, last_corner: None };
@@ -395,10 +517,15 @@ impl App {
         };
 
         let tray = Tray::new(&mut renderer, &self.settings, self.pets.entries(), &self.pet)?;
-        let pointer = self.pointer().unwrap_or(dvec2(400.0, 400.0));
+        let pointer = self.pointer();
+        #[cfg(feature = "perf")]
+        let pointer = crate::perf::replay(pointer);
+        let pointer = pointer.unwrap_or(dvec2(400.0, 400.0));
         let scale = platform::scale_at(pointer);
         let unit = scale * self.unit();
-        let nest_screen = nest_corner(&cat_stage.window, pointer, unit, scale);
+        let monitors = all_monitor_rects(&cat_stage.window);
+        let nest_screen =
+            nest_position(&monitors, &cat_stage.window, pointer, unit, scale, self.settings.nest_pos);
         let refresh = cat_stage
             .window
             .current_monitor()
@@ -407,7 +534,10 @@ impl App {
             .map_or(60.0, |r| f64::from(r) / 1000.0);
         let mut cat = Cat::new((pointer / unit).as_vec2());
         cat.set_manner(self.pet.manner.clone());
-        let intro = (self.settings.startup_animation && !self.options.demo && self.options.seconds.is_none()).then(|| {
+        let play_intro = self.settings.startup_animation && !self.options.demo && self.options.seconds.is_none();
+        #[cfg(feature = "perf")]
+        let play_intro = play_intro || crate::perf::intro();
+        let intro = play_intro.then(|| {
             let (disp_origin, disp_size) = display_rect(&cat_stage.window, pointer);
             let pixels = platform::pixels(&cat_stage.window);
             Intro::new(disp_origin, disp_size, scale, unit, pixels, NEST_HALF_SIZE)
@@ -441,6 +571,9 @@ impl App {
             nest_screen,
             nest_open: 0.0,
             nest_drawn: None,
+            nest_drag: None,
+            nest_hittest: false,
+            nest_grabbing: false,
             toy_drawn: None,
             toy_below_cat: false,
             dot_drawn: None,
@@ -451,6 +584,8 @@ impl App {
             last_buttons: [false; 3],
             cursor_checked: now - CURSOR_CHECK,
             on_top_checked: now,
+            monitors,
+            monitors_checked: now,
             drawn: now - Duration::from_secs(1),
             refresh,
         })
@@ -510,10 +645,14 @@ impl App {
         if self.options.seconds.is_some_and(|s| (now - self.started).as_secs_f64() > s) {
             return None;
         }
-        let pointer = self.pointer();
+        let mut nest_command = None;
+        #[cfg(feature = "perf")]
+        crate::perf::begin(now, &mut self.shown, &mut nest_command, &mut self.settings.yarn);
+        let pointer = measured!(Pointer, self.pointer());
+        #[cfg(feature = "perf")]
+        let pointer = crate::perf::replay(pointer);
         let dt = (now - self.ticked).as_secs_f32();
         self.ticked = now;
-        let mut nest_command = None;
         if let Some(event) = self.updater.poll(now) {
             match event {
                 UpdateEvent::Label { text, enabled, tooltip } => {
@@ -581,7 +720,7 @@ impl App {
             self.fullscreen_checked = now;
             let probe = pointer.unwrap_or(scene.pointer);
             let was_paused = self.fullscreen_paused;
-            self.fullscreen_paused = platform::is_fullscreen(probe);
+            self.fullscreen_paused = measured!(Fullscreen, platform::is_fullscreen(probe));
             if was_paused && !self.fullscreen_paused {
                 scene.cursor_checked = now - CURSOR_CHECK;
             }
@@ -595,6 +734,8 @@ impl App {
             scene.sounds.stop();
             scene.arrow.show();
             scene.cat_stage.show(false);
+            scene.set_nest_interactive(false, false);
+            scene.nest_drag = None;
             scene.nest_stage.show(false);
             scene.nest_drawn = None;
             scene.toy_stage.show(false);
@@ -612,7 +753,9 @@ impl App {
                 scene.scale = platform::scale_at(pointer);
                 scene.pointer = pointer;
             }
-            let signals = scene.senses.read();
+            let signals = measured!(Senses, scene.senses.read());
+            #[cfg(feature = "perf")]
+            let signals = crate::perf::signals(signals);
             let interrupted = nest_command.is_some()
                 || scene.intro.as_ref().is_some_and(Intro::can_interrupt) && signals.buttons.contains(&true);
             if interrupted {
@@ -704,7 +847,7 @@ impl App {
                     let corner = at - ANCHOR.as_dvec2() * scene.unit;
                     scene.cat_stage.move_to((corner * pixels).floor() / pixels);
                     scene.cat_stage.show(true);
-                    let figure = self.pet.figure(&scene.cat);
+                    let figure = measured!(Figure, self.pet.figure(&scene.cat));
                     let _ = scene.cat_stage.draw(&scene.renderer, &figure, at, ANCHOR, scene.unit);
                     scene.intro_stage = None;
                     scene.cursor_checked = now - CURSOR_CHECK;
@@ -716,7 +859,7 @@ impl App {
                         intro_stage.move_to((corner * pixels).floor() / pixels);
                         intro_stage.show(true);
                     }
-                    let figure = self.pet.figure(&scene.cat);
+                    let figure = measured!(Figure, self.pet.figure(&scene.cat));
                     let _ = intro_stage.draw_scaled(
                         &scene.renderer,
                         &figure,
@@ -741,7 +884,8 @@ impl App {
             scene.cat.rescale((scene.unit / unit) as f32);
             scene.unit = unit;
             if scene.cat.is_resting_in_nest() {
-                scene.nest_screen = nest_corner(&scene.cat_stage.window, scene.nest_screen, scene.unit, scene.scale);
+                let (pos, size) = rect_for_point(&scene.monitors, &scene.cat_stage.window, scene.nest_screen);
+                scene.nest_screen = clamp_nest_to_rect(scene.nest_screen, pos, size, scene.unit, scene.scale);
                 scene.cat.set_nest_screen((scene.nest_screen / scene.unit).as_vec2());
                 scene.nest_drawn = None;
             }
@@ -749,10 +893,14 @@ impl App {
         let signals = if self.options.demo {
             Signals::default()
         } else {
-            let signals = scene.senses.read();
+            let signals = measured!(Senses, scene.senses.read());
             // Drain scroll, click and volume events accumulated while hidden.
             if scene.cat_stage.shown { signals } else { Signals::default() }
         };
+        #[cfg(feature = "perf")]
+        let signals = crate::perf::signals(signals);
+        #[cfg(feature = "perf")]
+        crate::perf::input(pointer_moved, signals);
         let shake = if self.options.demo || signals.buttons.contains(&true) {
             // A drag can change direction many times without being a shake.
             scene.shakes = ShakeDetector::default();
@@ -765,19 +913,77 @@ impl App {
             )
         };
 
+        if now - scene.monitors_checked >= MONITOR_CHECK
+            || !scene.monitors.iter().any(|(p, s)| {
+                scene.pointer.x >= p.x
+                    && scene.pointer.x < p.x + s.x
+                    && scene.pointer.y >= p.y
+                    && scene.pointer.y < p.y + s.y
+            })
+        {
+            scene.monitors_checked = now;
+            scene.monitors = all_monitor_rects(&scene.cat_stage.window);
+        }
+
         // Nest rest is explicit. Ordinary desktop clicks must never end it.
         if let Some(rest) = scene.cat.nest_request(nest_command, shake) {
             if rest {
-                scene.nest_screen = nest_corner(&scene.cat_stage.window, scene.pointer, scene.unit, scene.scale);
+                scene.nest_screen = nest_position(
+                    &scene.monitors,
+                    &scene.cat_stage.window,
+                    scene.pointer,
+                    scene.unit,
+                    scene.scale,
+                    self.settings.nest_pos,
+                );
                 scene.cat.go_to_nest((scene.nest_screen / scene.unit).as_vec2());
                 scene.nest_drawn = None;
+                scene.nest_drag = None;
                 scene.tray.set_resting(true);
                 scene.cursor_checked = now - CURSOR_CHECK;
             } else {
                 scene.cat.wake_from_nest();
+                scene.nest_drag = None;
+                scene.set_nest_interactive(false, false);
                 scene.tray.set_resting(false);
                 scene.cursor_checked = now - CURSOR_CHECK;
             }
+        }
+
+        // Allow freely dragging the cat bed anywhere on screen while resting in nest.
+        let mut save_nest_pos = None;
+        if !self.options.demo && scene.cat.is_resting_in_nest() && scene.nest_open > 0.5 {
+            let left_now = signals.buttons[0];
+            let left_just_pressed = left_now && !scene.last_buttons[0];
+            let over_bed = pointer_over_nest(scene.pointer, scene.nest_screen, scene.unit);
+            if left_just_pressed && over_bed {
+                scene.nest_drag = Some((scene.nest_screen - scene.pointer, scene.nest_screen));
+            }
+            if let Some((offset, start_pos)) = scene.nest_drag {
+                if left_now {
+                    let desired = scene.pointer + offset;
+                    let (pos, size) = rect_for_point(&scene.monitors, &scene.cat_stage.window, scene.pointer);
+                    let clamped = clamp_nest_to_rect(desired, pos, size, scene.unit, scene.scale);
+                    if clamped != scene.nest_screen {
+                        scene.nest_screen = clamped;
+                        scene.cat.drag_nest_screen((clamped / scene.unit).as_vec2());
+                    }
+                    scene.set_nest_interactive(true, true);
+                } else {
+                    scene.nest_drag = None;
+                    if scene.nest_screen.distance(start_pos) >= 2.0 {
+                        let (pos, size) = rect_for_point(&scene.monitors, &scene.cat_stage.window, scene.nest_screen);
+                        save_nest_pos =
+                            Some(normalize_nest_pos(scene.nest_screen, pos, size, scene.unit, scene.scale));
+                    }
+                    scene.set_nest_interactive(over_bed, false);
+                }
+            } else {
+                scene.set_nest_interactive(over_bed, false);
+            }
+        } else {
+            scene.nest_drag = None;
+            scene.set_nest_interactive(false, false);
         }
 
         let input = Input {
@@ -788,10 +994,18 @@ impl App {
             volume: signals.volume,
             shake: shake.filter(|&s| s != Shake::Nest),
         };
+        if let Some(screen_bounds) = ScreenBounds::from_monitors(&scene.monitors, scene.pointer, scene.unit) {
+            scene.cat.set_screen_bounds(screen_bounds);
+        }
         scene.cat.yarn_enabled = self.settings.yarn;
-        let (bounds_min, bounds_max) = toy_bounds(&scene.cat_stage.window, scene.pointer, scene.unit, scene.scale);
-        scene.cat.set_bounds(bounds_min, bounds_max);
-        scene.cat.update(dt, input);
+        // Only yarn uses these bounds. Refresh before its very first update,
+        // including when enabled after changing display or scale.
+        if scene.cat.yarn_enabled {
+            let (bounds_min, bounds_max) =
+                measured!(Bounds, toy_bounds(&scene.cat_stage.window, scene.pointer, scene.unit, scene.scale));
+            scene.cat.set_bounds(bounds_min, bounds_max);
+        }
+        measured!(Update, scene.cat.update(dt, input));
         scene.sounds.update(&scene.cat, dt, input.volume.is_some(), self.settings.sound && !self.options.demo);
 
         // Animate the corner cat bed smoothly on appear/disappear; redraw 0 frames/s once settled!
@@ -886,15 +1100,16 @@ impl App {
             scene.over_menu = false;
         } else if buttons_changed || pointer_moved || now - scene.menu_checked >= MENU_CHECK {
             scene.menu_checked = now;
-            scene.over_menu = platform::over_menu(scene.pointer);
+            scene.over_menu = measured!(Menu, platform::over_menu(scene.pointer));
         }
         let (menu_scale, menu_animating) = step_menu_scale(scene.menu_scale, scene.over_menu, dt);
         scene.menu_scale = menu_scale;
 
         // Cap the cat Metal overlay at 60 Hz so ProMotion 120 Hz web scrolling (e.g. Chrome)
         // never competes with 120 fps transparent WindowServer overlay commits.
+        let nest_dragging = scene.nest_drag.is_some();
         let cat_fps = scene.refresh.min(60.0);
-        let every = if menu_animating {
+        let every = if menu_animating || nest_dragging {
             1.0 / cat_fps
         } else {
             match scene.cat.activity() {
@@ -915,14 +1130,14 @@ impl App {
         let redraw = since >= every || !scene.cat_stage.shown;
         // On high-refresh displays, move the last rendered pose between
         // animation frames. Also position before showing an occluded surface.
-        if !scene.cat_stage.shown || (fast_follow && !redraw) {
+        if !scene.cat_stage.shown || ((fast_follow || nest_dragging) && !redraw) {
             let pixels = platform::pixels(&scene.cat_stage.window);
             let corner = at - ANCHOR.as_dvec2() * scene.unit;
             scene.cat_stage.move_to((corner * pixels).floor() / pixels);
             scene.cat_stage.show(true);
         }
         if redraw {
-            let figure = self.pet.figure(&scene.cat);
+            let figure = measured!(Figure, self.pet.figure(&scene.cat));
             let drawn = scene.cat_stage.draw_scaled(&scene.renderer, &figure, at, ANCHOR, scene.unit, draw_unit);
             if drawn == Drawn::Yes {
                 if scene.cat.activity() == Activity::Moving && since < 0.5 {
@@ -931,9 +1146,9 @@ impl App {
                 scene.drawn = now;
             }
         }
-        let wait = if fast_follow || (pointer_moved && scene.dot_wanted) {
+        let wait = if fast_follow || (pointer_moved && (scene.dot_wanted || nest_dragging)) {
             1.0 / scene.refresh.min(120.0)
-        } else if menu_animating {
+        } else if menu_animating || nest_dragging {
             1.0 / cat_fps
         } else if pointer_moved && scene.cat.is_resting_in_nest() {
             // Poll pointer smoothly at 60 Hz while moving in rest mode so wake-up swipes feel instant,
@@ -949,7 +1164,7 @@ impl App {
         };
 
         let want_replace = self.settings.replace && !scene.cat.is_resting_in_nest();
-        scene.replace_arrow(want_replace, now);
+        measured!(Cursor, scene.replace_arrow(want_replace, now));
         if now - scene.on_top_checked > ON_TOP_CHECK {
             scene.on_top_checked = now;
             if scene.nest_stage.shown {
@@ -966,6 +1181,9 @@ impl App {
             if scene.toy_stage.shown && !scene.toy_below_cat {
                 platform::keep_on_top(&scene.toy_stage.window);
             }
+        }
+        if let Some(pos) = save_nest_pos {
+            self.set(|s| s.nest_pos = Some(pos));
         }
         Some(now + Duration::from_secs_f64(wait))
     }
@@ -989,6 +1207,20 @@ fn scaled_cat_position(pointer: DVec2, cat_at: DVec2, scale: f64) -> DVec2 {
 }
 
 impl Scene {
+    fn set_nest_interactive(&mut self, interactive: bool, dragging: bool) {
+        let changed = self.nest_hittest != interactive;
+        if changed {
+            self.nest_hittest = interactive;
+            let _ = self.nest_stage.window.set_cursor_hittest(interactive);
+        }
+        if interactive && (changed || self.nest_grabbing != dragging) {
+            self.nest_grabbing = dragging;
+            self.nest_stage.window.set_cursor(if dragging { CursorIcon::Grabbing } else { CursorIcon::Grab });
+        } else if !interactive {
+            self.nest_grabbing = false;
+        }
+    }
+
     fn replace_arrow(&mut self, replace: bool, now: Instant) {
         if now - self.cursor_checked >= CURSOR_CHECK {
             self.cursor_checked = now;
@@ -1061,7 +1293,35 @@ impl ApplicationHandler for App {
             return;
         }
         match self.tick() {
-            Some(next) => target.set_control_flow(ControlFlow::WaitUntil(next)),
+            Some(next) => {
+                #[cfg(feature = "perf")]
+                if let Some(scene) = &self.scene {
+                    let state = if !self.shown {
+                        "hidden"
+                    } else if self.fullscreen_paused {
+                        "fullscreen"
+                    } else if scene.intro.is_some() {
+                        "intro"
+                    } else if scene.cat.is_settled_in_nest() {
+                        "nest"
+                    } else if scene.cat.is_resting_in_nest() {
+                        "return"
+                    } else {
+                        match scene.cat.activity() {
+                            Activity::Moving => "move",
+                            Activity::Settling => "settle",
+                            Activity::Idle => "idle",
+                            Activity::Asleep => "sleep",
+                        }
+                    };
+                    let distance = scene.pointer.distance(scene.cat.screen().as_dvec2() * scene.unit);
+                    if let Err(error) = crate::perf::end(state, scene.refresh, distance) {
+                        self.failure = Some(error.into());
+                        return target.exit();
+                    }
+                }
+                target.set_control_flow(ControlFlow::WaitUntil(next));
+            }
             None => target.exit(),
         }
     }
@@ -1101,6 +1361,37 @@ mod tests {
         assert_eq!(cat.nest_request(None, Some(Shake::Hard)), None);
         assert_eq!(cat.nest_request(None, Some(Shake::Nest)), Some(false));
         assert_eq!(cat.nest_request(Some(false), None), Some(false));
+    }
+
+    #[test]
+    fn dragging_nest_moves_settled_pet_and_normalizes_position_within_display() {
+        let mut cat = Cat::new(Vec2::ZERO);
+        cat.go_to_nest(Vec2::new(600.0, 420.0));
+        for _ in 0..240 {
+            cat.update(1.0 / 60.0, Input::default());
+        }
+        assert!(cat.is_settled_in_nest());
+
+        // Dragging carries the sleeping pet immediately without waking it.
+        let moved = Vec2::new(180.0, 140.0);
+        cat.drag_nest_screen(moved);
+        assert!(cat.is_settled_in_nest());
+        assert!(cat.screen().distance(moved) < 0.01);
+
+        // Hit-test oval accepts points on the bed/cat and rejects distant transparent corners.
+        let nest = dvec2(300.0, 260.0);
+        assert!(pointer_over_nest(nest, nest, 0.9));
+        assert!(pointer_over_nest(nest + dvec2(25.0, -10.0), nest, 0.9));
+        assert!(!pointer_over_nest(nest + dvec2(70.0, 50.0), nest, 0.9));
+
+        // Clamping + permille normalization round-trips cleanly inside display bounds.
+        let (pos, size) = (dvec2(0.0, 0.0), dvec2(1440.0, 900.0));
+        let clamped = clamp_nest_to_rect(dvec2(-200.0, 2000.0), pos, size, 0.9, 1.0);
+        let (min, max) = nest_drag_bounds(pos, size, 0.9, 1.0);
+        assert_eq!(clamped, dvec2(min.x, max.y));
+        assert_eq!(normalize_nest_pos(clamped, pos, size, 0.9, 1.0), (0, 1000));
+        let mid = min.lerp(max, 0.5);
+        assert_eq!(normalize_nest_pos(mid, pos, size, 0.9, 1.0), (500, 500));
     }
 
     #[test]

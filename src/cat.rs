@@ -7,9 +7,11 @@
 //! plane seen from 22 degrees above (`GROUND_Y = sin 22°`, `HEIGHT_Y = cos 22°`),
 //! so `to_ground` and `to_screen` convert between screen pixels and ground space.
 
+mod edge;
 mod events;
 mod motion;
 mod yarn;
+pub use edge::{ScreenBounds, SurfaceEdge};
 pub use events::CueEvents;
 pub use yarn::Yarn;
 
@@ -182,6 +184,8 @@ pub struct Cat {
     pub yarn_enabled: bool,
     pub yarn: Option<Yarn>,
     desk_bounds: Option<(Vec2, Vec2)>,
+    screen_bounds: Option<ScreenBounds>,
+    edge: edge::EdgeState,
     /// Normalized reach (`0..1`) of left and right forepaws during a slap.
     pub tap: [f32; 2],
     pub since_hit: [f32; 2],
@@ -240,6 +244,8 @@ pub struct Cat {
     way: f32,
     turn_side: f32,
     dash: f32,
+    /// Smooth gallop back to the pointer after a stationary animation finishes (never teleports).
+    catch_up: bool,
     trail: Vec2,
     pace: f32,
     /// Gait state with hysteresis (`running` switches smoothly without jitter).
@@ -314,6 +320,8 @@ impl Cat {
             yarn_enabled: false,
             yarn: None,
             desk_bounds: None,
+            screen_bounds: None,
+            edge: edge::EdgeState::default(),
             tap: [0.0; 2],
             since_hit: [9.0; 2],
             impact: 0.0,
@@ -356,6 +364,7 @@ impl Cat {
             way: 0.0,
             turn_side: 0.0,
             dash: 0.0,
+            catch_up: false,
             trail: Vec2::ZERO,
             pace: 0.0,
             running: false,
@@ -498,6 +507,8 @@ impl Cat {
         self.speed = 0.0;
         self.vel = Vec2::ZERO;
         self.vel_lag = Spring2::default();
+        self.catch_up = false;
+        self.reset_edge();
         self.way = self.heading;
         self.reset_micro_paws();
     }
@@ -506,6 +517,8 @@ impl Cat {
     pub fn set_manner(&mut self, manner: Arc<Manner>) {
         let switched_morphology = self.manner.morphology != manner.morphology;
         self.end_act();
+        self.catch_up = false;
+        self.reset_edge();
         self.meow = None;
         self.volume = None;
         self.clicks.clear();
@@ -542,7 +555,7 @@ impl Cat {
     }
 
     pub fn is_repositioning(&self) -> bool {
-        self.still > 0.45 && self.dash == 0.0 && self.nest == NestMode::Active
+        self.still > 0.45 && self.dash == 0.0 && !self.catch_up && self.nest == NestMode::Active
     }
 
     pub fn volume_opacity(&self) -> f32 {
@@ -629,6 +642,8 @@ impl Cat {
         self.purr = 0.0;
         self.still = 0.0;
         self.dash = 0.0;
+        self.catch_up = false;
+        self.reset_edge();
         self.pointer_vel = Vec2::ZERO;
         self.trail = Vec2::ZERO;
         if self.native(Trigger::NestStart) {
@@ -645,6 +660,20 @@ impl Cat {
         }
     }
 
+    /// Moves the cat bed immediately while the user drags it, carrying a settled
+    /// sleeping pet smoothly along inside the bed without lag.
+    pub fn drag_nest_screen(&mut self, screen_pos: Vec2) {
+        let ground = to_ground(screen_pos);
+        match &mut self.nest {
+            NestMode::GoingToNest(pos) => *pos = ground,
+            NestMode::InNest(pos) => {
+                *pos = ground;
+                self.at = ground;
+            }
+            NestMode::Active => {}
+        }
+    }
+
     /// Wakes the cat from its cat bed with a lively hop back toward the cursor.
     pub fn wake_from_nest(&mut self) {
         if self.nest == NestMode::Active {
@@ -657,7 +686,9 @@ impl Cat {
         self.still = 0.0;
         self.rest_at = self.pointer;
         self.wake = f32::from(self.native(Trigger::NestLeave));
-        self.start_dash();
+        self.catch_up = false;
+        self.reset_edge();
+        self.start_catch_up();
         self.run_hold = 0.0;
         if !self.native(Trigger::NestLeave) {
             return;
@@ -709,6 +740,10 @@ impl Cat {
             *min *= ratio;
             *max *= ratio;
         }
+        if let Some(bounds) = self.screen_bounds.as_mut() {
+            bounds.min *= ratio;
+            bounds.max *= ratio;
+        }
         for mp in &mut self.micro_paws {
             mp.world += moved;
             mp.from += moved;
@@ -740,6 +775,10 @@ impl Cat {
         let shown = |v: f32| v > 0.01;
         let busy = !self.events.layers.is_empty()
             || self.act.is_some()
+            || self.catch_up
+            || self.edge.drop_timer > 0.0
+            || self.edge.hover > 0.05
+            || (self.edge.blend > 0.01 && self.edge.blend < 0.99)
             || self.meow.is_some()
             || self.volume.is_some()
             || self.yarn.is_some_and(Yarn::is_active)
@@ -768,12 +807,32 @@ impl Cat {
         }
     }
 
+    /// Starts a smooth gallop back to the pointer whenever the cat is far away
+    /// after a stationary animation, yarn chase, or waking from its nest.
+    pub(super) fn start_catch_up(&mut self) {
+        if self.stays() || self.chasing_yarn() {
+            return;
+        }
+        let reach = self.manner.motion.follow_distance;
+        if (self.pointer - self.at).length() > reach + 4.0 {
+            self.catch_up = true;
+            self.dash = 0.0;
+            self.still = 0.0;
+            self.way = (self.pointer - self.at).to_angle();
+            self.trail = Vec2::ZERO;
+        }
+    }
+
     /// Stops what it does, keeping the way it has turned to by now.
     fn end_act(&mut self) {
+        let was_staying = self.stays();
         self.act = None;
         self.paw_speed = 1.0;
         self.heading = wrap(self.heading + self.spin);
         self.spin = 0.0;
+        if was_staying {
+            self.start_catch_up();
+        }
     }
 
     fn begin(&mut self, act: Act) {
@@ -786,6 +845,9 @@ impl Cat {
             }
         }
         self.act = Some((act, 0.0));
+        if self.stays() {
+            self.catch_up = false;
+        }
     }
 
     /// The pet's own action in the works.
@@ -902,25 +964,52 @@ impl Cat {
         }
         let prev_left = self.held[0];
         self.react(dt, input);
+        let was_chasing = self.chasing_yarn();
         self.update_yarn(dt, input, prev_left);
         if self.chasing_yarn() {
+            self.catch_up = false;
             self.still = self.still.min(0.2);
             self.rest_at = self.pointer;
+        } else if was_chasing {
+            self.start_catch_up();
         }
-        self.follow(dt);
+        if self.catch_up || (self.stays() && !matches!(self.act, Some((Act::Stretch, _)))) {
+            self.still = 0.0;
+            self.rest_at = self.pointer;
+        }
+        self.update_edge(dt, input);
+        if self.on_edge() {
+            self.follow_edge(dt);
+        } else {
+            self.follow(dt);
+            self.clamp_ground_to_edges();
+        }
+        let was_chasing = self.chasing_yarn();
         self.interact_yarn();
+        if was_chasing && !self.chasing_yarn() {
+            self.start_catch_up();
+        }
 
         let rest = |after: f32| if self.still > after { 1.0 } else { 0.0 };
         let habits = &self.manner.habits;
-        let (mut sit, lie, sleep) = (rest(habits.sit_after), rest(habits.lie_after), rest(habits.sleep_after));
-        if input.loading && self.native(Trigger::Loading) && self.still > 0.3 && self.speed < 2.0 {
+        let (mut sit, lie, sleep) = if self.on_edge() {
+            (0.0, 0.0, 0.0)
+        } else {
+            (rest(habits.sit_after), rest(habits.lie_after), rest(habits.sleep_after))
+        };
+        if !self.on_edge() && input.loading && self.native(Trigger::Loading) && self.still > 0.3 && self.speed < 2.0 {
             sit = 1.0;
         }
         let up = if sit == 0.0 { 7.0 } else { 5.0 };
         self.sit = ease(self.sit, sit, up, dt);
         self.lie = ease(self.lie, lie, if lie == 0.0 { up } else { 3.0 }, dt);
         self.sleep = ease(self.sleep, sleep, if sleep == 0.0 { 10.0 } else { 1.1 }, dt);
-        self.loading = ease(self.loading, f32::from(input.loading && self.native(Trigger::Loading)), 10.0, dt);
+        self.loading = ease(
+            self.loading,
+            f32::from(!self.on_edge() && input.loading && self.native(Trigger::Loading)),
+            10.0,
+            dt,
+        );
         self.transitions(gone, dt);
 
         self.blink = self.blinking();
@@ -1100,6 +1189,7 @@ impl Cat {
             || self.sit > 0.15
             || self.lie > 0.15
             || self.stretch > 0.1
+            || self.edge.blend > 0.05
             || self.act.is_some();
         if active_gait {
             self.reset_micro_paws();
@@ -1183,6 +1273,7 @@ impl Cat {
             && self.sit < 0.15
             && self.lie < 0.15
             && self.stretch < 0.1
+            && self.edge.blend < 0.05
             && self.act.is_none()
         {
             for &i in ground_paws {
@@ -1390,6 +1481,7 @@ impl Cat {
                 pose.wing_sweep = [mix(pose.wing_sweep[0], deg(-12.0), hover), mix(pose.wing_sweep[1], deg(-12.0), hover)];
             }
         }
+        self.apply_edge_pose(&mut pose);
         // Ear twitch and blinking.
         pose.ear_pitch[0] += self.twitch[0] * 0.55;
         pose.ear_pitch[1] += self.twitch[1] * 0.55;
@@ -1445,7 +1537,11 @@ impl Cat {
     fn stays(&self) -> bool {
         match self.act {
             Some((Act::Purr | Act::Fall | Act::Stretch, _)) => true,
-            Some((Act::Custom(i), _)) => matches!(self.manner.actions[i].on, Trigger::Shake | Trigger::HardShake),
+            Some((Act::Custom(i), _)) => {
+                let action = &self.manner.actions[i];
+                matches!(action.on, Trigger::Shake | Trigger::HardShake)
+                    || (!action.on.rests() && action.seconds >= 1.2 && !self.aims())
+            }
             _ => false,
         }
     }
@@ -1470,6 +1566,7 @@ impl Cat {
     /// Now and then does one of the pet's own actions for how it rests.
     fn play_tricks(&mut self) {
         let busy = self.act.is_some()
+            || self.on_edge()
             || self.meow.is_some()
             || (self.speed > 2.0 && !self.is_repositioning())
             || self.ball.max(self.stretch).max(self.loading) > 0.05;
@@ -1529,16 +1626,34 @@ impl Cat {
             self.dragging = false;
         }
         self.gesture_edges(input, dt, was_dragging);
-        self.stretch = ease(self.stretch, f32::from(self.dragging && self.native(Trigger::Drag)), 12.0, dt);
+        self.stretch =
+            ease(self.stretch, f32::from(self.dragging && !self.stays() && self.native(Trigger::Drag)), 12.0, dt);
 
         // Keep edges, not held frames. Middle is its own event, even if another key is down.
+        let on_edge = self.on_edge();
         let pressed = |i: usize| input.buttons[i] && !self.held[i];
         let mask = if pressed(2) { 3 } else { u8::from(pressed(0)) | (u8::from(pressed(1)) << 1) };
-        let blocked =
-            matches!(self.act, Some((Act::Fall, _))) || self.custom().is_some_and(|a| a.on == Trigger::HardShake);
-        if blocked || input.shake == Some(Shake::Hard) {
+        let blocked = on_edge
+            || matches!(self.act, Some((Act::Fall, _)))
+            || self.custom().is_some_and(|a| a.on == Trigger::HardShake);
+        let playing_in_place = self.stays() && !matches!(self.act, Some((Act::Stretch, _)));
+        if on_edge {
+            self.dragging = false;
+            self.stretch = ease(self.stretch, 0.0, 14.0, dt);
+            self.clicks.clear();
+        } else if blocked || input.shake == Some(Shake::Hard) {
             self.clicks.clear();
             self.meow = None;
+        } else if playing_in_place {
+            self.clicks.clear();
+            if mask != 0 && !self.dragging {
+                let trigger = match mask {
+                    3 => Trigger::MiddleClick,
+                    2 => Trigger::RightClick,
+                    _ => Trigger::LeftClick,
+                };
+                self.flag(trigger);
+            }
         } else if mask != 0 && !self.dragging {
             let trigger = match mask {
                 3 => Trigger::MiddleClick,
@@ -1556,16 +1671,18 @@ impl Cat {
         let ready = match self.act {
             Some((act @ Act::Paw(_), t)) => t >= act.seconds(&self.manner) * 0.52,
             Some((Act::Custom(i), _)) => self.manner.actions[i].interruptible.unwrap_or_else(|| {
-                !matches!(
-                    self.manner.actions[i].on,
-                    Trigger::LeftClick | Trigger::RightClick | Trigger::MiddleClick | Trigger::HardShake
-                )
+                !playing_in_place
+                    && !matches!(
+                        self.manner.actions[i].on,
+                        Trigger::LeftClick | Trigger::RightClick | Trigger::MiddleClick | Trigger::HardShake
+                    )
             }),
-            Some((Act::Fall, _)) => false,
+            Some((Act::Purr | Act::Fall, _)) => false,
             _ => true,
         };
         if ready
             && self.dash == 0.0
+            && !self.catch_up
             && let Some((mask, trigger, at)) = self.clicks.pop_front()
         {
             let chained = matches!(self.act, Some((Act::Paw(_), _)));
@@ -1602,7 +1719,7 @@ impl Cat {
 
         // Scroll wheel -> directional curled furball roll (forward on scroll down, backward on scroll up)
         // that scales speed with scroll intensity and always finishes cleanly upright without rewinding.
-        if input.scroll.abs() > 1e-3 && self.scroll_native() {
+        if !on_edge && input.scroll.abs() > 1e-3 && self.scroll_native() {
             self.scrolled = 0.0;
             let dir_sign = input.scroll.signum();
             self.roll_dir = dir_sign;
@@ -1617,7 +1734,7 @@ impl Cat {
         } else {
             self.scrolled += dt;
         }
-        let rolling = self.scrolled < 0.16 && !matches!(self.act, Some((Act::Fall, _)));
+        let rolling = self.scrolled < 0.16 && !playing_in_place && !on_edge;
         if rolling {
             self.ball = ease(self.ball, 1.0, 18.0, dt);
             if input.scroll.abs() <= 1e-3 {
@@ -1654,27 +1771,31 @@ impl Cat {
         }
 
         // Gentle shake -> happy purr spin; Hard shake -> dizzy spin & fall onto back.
+        // Suppress shake actions while latched on a screen wall/ceiling so the pet never
+        // detaches awkwardly into mid-air while the user works along the edge.
         let shaken = self.custom().is_some_and(|a| a.on == Trigger::HardShake);
         let idle = self.custom().is_none_or(|a| a.on.rests());
-        match (input.shake, self.act) {
-            (Some(Shake::Hard), Some((Act::Fall, _))) => {}
-            (Some(Shake::Hard), _) if shaken => {}
-            (Some(Shake::Hard), _) => match self.primary(Trigger::HardShake) {
-                Some(action) => self.begin(Act::Custom(action)),
-                None if !self.native(Trigger::HardShake) => {}
-                None => {
-                    self.begin(Act::Fall);
-                    let side = if self.heading.cos() >= 0.0 { 0.0 } else { PI };
-                    self.lands = wrap(side - self.heading);
+        if !on_edge {
+            match (input.shake, self.act) {
+                (Some(Shake::Hard), Some((Act::Fall, _))) => {}
+                (Some(Shake::Hard), _) if shaken => {}
+                (Some(Shake::Hard), _) => match self.primary(Trigger::HardShake) {
+                    Some(action) => self.begin(Act::Custom(action)),
+                    None if !self.native(Trigger::HardShake) => {}
+                    None => {
+                        self.begin(Act::Fall);
+                        let side = if self.heading.cos() >= 0.0 { 0.0 } else { PI };
+                        self.lands = wrap(side - self.heading);
+                    }
+                },
+                (Some(Shake::Gentle), None | Some((Act::Custom(_), _))) if idle => {
+                    let action = self.primary(Trigger::Shake);
+                    if action.is_some() || self.native(Trigger::Shake) {
+                        self.begin(action.map_or(Act::Purr, Act::Custom));
+                    }
                 }
-            },
-            (Some(Shake::Gentle), None | Some((Act::Custom(_), _))) if idle => {
-                let action = self.primary(Trigger::Shake);
-                if action.is_some() || self.native(Trigger::Shake) {
-                    self.begin(action.map_or(Act::Purr, Act::Custom));
-                }
+                _ => {}
             }
-            _ => {}
         }
 
         let (mut purr, mut fall, mut dizzy, mut impact) = (0.0, 0.0, 0.0, 0.0);
@@ -1741,17 +1862,14 @@ impl Cat {
                 }
             }
             let done = t >= act.seconds(&self.manner);
-            let can_be_left = act != Act::Fall && act != Act::Stretch && self.stays();
-            let left_behind = can_be_left && self.pointer.distance(self.at) > 260.0 && self.pace < 200.0;
             let stirred = self.custom().is_some_and(|a| !self.rests_as(a.on));
             if done
-                && !left_behind
                 && !stirred
                 && let Act::Custom(i) = act
                 && let Some(next) = self.next_action(i)
             {
                 self.begin(Act::Custom(next));
-            } else if done || left_behind || stirred {
+            } else if done || stirred {
                 self.end_act();
             } else {
                 self.act = Some((act, t));
@@ -1777,6 +1895,7 @@ impl Cat {
         self.play_tricks();
         // Occasional relaxing bow stretch while sitting.
         if self.manner.idle.stretch
+            && !self.on_edge()
             && self.resting()
             && self.sit > 0.9
             && self.lie < 0.1

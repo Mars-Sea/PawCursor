@@ -48,6 +48,8 @@ up = -2.7
 sit_after = 6
 lie_after = 14
 sleep_after = 40
+wall = "none"
+ceiling = "none"
 
 [nest]
 style = "basket"

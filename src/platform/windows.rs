@@ -1,5 +1,6 @@
 use super::Signals;
 use cat_cursor::volume::{Change, Volume};
+mod download;
 mod output;
 use glam::{DVec2, dvec2};
 use std::{
@@ -20,8 +21,8 @@ use windows_sys::Win32::{
         S_OK, WPARAM,
     },
     Graphics::Gdi::{
-        CreateBitmap, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromPoint, MonitorFromWindow,
+        CreateBitmap, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow,
     },
     System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE},
     System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -44,7 +45,7 @@ use windows_sys::Win32::{
             RegisterRawInputDevices,
         },
         Shell::{
-            QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE,
+            QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
             SHQueryUserNotificationState, ShellExecuteW,
         },
         WindowsAndMessaging::{
@@ -177,9 +178,19 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enabled: bool) -> io::Result<()> {
+    if !enabled {
+        return update_autostart(None);
+    }
+    let exe = env::current_exe()?;
+    update_autostart(Some(&autostart_command_for(&exe)))?;
+    download::offer_properties(exe);
+    Ok(())
+}
+
+fn update_autostart(command: Option<&str>) -> io::Result<()> {
     let subkey = wide(RUN_SUBKEY);
     let value_name = wide(RUN_VALUE);
-    if !enabled {
+    let Some(command) = command else {
         let mut key: HKEY = null_mut();
         // SAFETY: pointers are valid and `key` is closed if opened.
         let status = unsafe {
@@ -199,10 +210,8 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
         } else {
             Err(io::Error::from_raw_os_error(status as i32))
         };
-    }
-
-    let exe = env::current_exe()?;
-    let data = wide(&autostart_command_for(&exe));
+    };
+    let data = wide(command);
     let mut key: HKEY = null_mut();
     // SAFETY: pointers are valid, byte size matches UTF-16 buffer including NUL, and `key` is closed.
     let status = unsafe {
@@ -240,7 +249,8 @@ pub fn sync_autostart() {
     let Ok(exe) = env::current_exe() else { return };
     let desired = autostart_command_for(&exe);
     if existing != desired {
-        let _ = set_autostart(true);
+        // Path maintenance at login must never raise an interactive prompt.
+        let _ = update_autostart(Some(&desired));
     }
 }
 
@@ -807,6 +817,11 @@ mod tests {
         assert!(!is_shell_desktop_class("Chrome_WidgetWin_1"));
         assert!(is_framed_desktop_window(WS_CAPTION | WS_THICKFRAME));
         assert!(!is_framed_desktop_window(WS_POPUP));
-        assert_eq!(autostart_command_for(std::path::Path::new(r"C:\Apps\Paw Cursor.exe")), r#""C:\Apps\Paw Cursor.exe""#);
+    }
+
+    #[test]
+    fn autostart_quotes_the_full_executable_path() {
+        let exe = std::path::Path::new(r"D:\软件\Paw Cursor.exe");
+        assert_eq!(autostart_command_for(exe), r#""D:\软件\Paw Cursor.exe""#);
     }
 }

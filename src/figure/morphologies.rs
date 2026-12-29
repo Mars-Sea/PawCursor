@@ -26,6 +26,7 @@ impl Figure {
             space = CatSpace::new(facing, &pose, rolled, barrel, lift);
             space.pivot_y = pivot_y;
         }
+        space = space.with_surface(cat.edge_tilt(), cat.edge_lift());
         (space, tumbling)
     }
 

@@ -607,12 +607,12 @@ export function App() {
           <span className="truncate">
             {t.footer.attribution}{' '}
             <a
-              href="https://cat-cursor-xi.vercel.app/"
+              href="https://www.catcursor.space"
               target="_blank"
               rel="noreferrer"
               className="font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--accent)]"
             >
-              cat-cursor-xi.vercel.app
+              www.catcursor.space
             </a>
           </span>
           <div className="flex shrink-0 items-center gap-2.5 sm:gap-3">

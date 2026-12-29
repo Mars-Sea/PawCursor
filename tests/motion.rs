@@ -303,18 +303,270 @@ fn chasing_resumes_when_a_jump_turns_into_a_sweep() {
 }
 
 #[test]
-fn a_shake_does_not_strand_the_pet_across_the_screen() {
+fn shake_animations_play_in_place_then_run_to_pointer_without_teleporting() {
     use cat_cursor::signals::Shake;
-    for shake in [Shake::Gentle, Shake::Hard] {
+    let dt = 1. / 60.;
+    for (shake, duration_frames) in [(Shake::Gentle, 150), (Shake::Hard, 156)] {
         let mut cat = Cat::new(Vec2::ZERO);
-        cat.update(1. / 60., Input { shake: Some(shake), ..Default::default() });
-        for i in 1..=20 {
-            let point = Vec2::X * (i as f32 * 60.);
-            cat.update(1. / 60., Input::at(point));
-            assert!(cat.screen().distance(point) < 100.);
+        let start = cat.screen();
+        cat.update(dt, Input { shake: Some(shake), ..Default::default() });
+        let mut peaked = false;
+        let far = Vec2::new(720.0, 120.0);
+        // Move pointer far away (and even click) while Purr / Fall plays: pet must stay in place.
+        for i in 1..=duration_frames {
+            let t = (i as f32 / 30.0).min(1.0);
+            let point = far * t;
+            let click = i == 60;
+            cat.update(dt, Input { pointer: point, buttons: [click, false, false], ..Default::default() });
+            peaked |= cat.dizzy.max(cat.purr) > 0.5;
+            assert!(
+                cat.screen().distance(start) < 0.5,
+                "{shake:?} slid away at frame {i}: start={start:?} now={:?}",
+                cat.screen()
+            );
         }
-        assert!(cat.dizzy.max(cat.purr) > 0.1);
+        assert!(peaked, "{shake:?} should have played its animation in place");
+
+        // Once finished, the pet must run smoothly to the pointer (even if the pointer keeps moving),
+        // never teleporting in a single frame.
+        let mut prev = cat.screen();
+        let mut max_step = 0.0_f32;
+        let mut peak_speed = 0.0_f32;
+        let mut mid_flight_frames = 0;
+        let mut target = far;
+        for i in 0..120 {
+            if i < 30 {
+                target.x += 4.0;
+            }
+            cat.update(dt, Input::at(target));
+            let now = cat.screen();
+            let step = now.distance(prev);
+            max_step = max_step.max(step);
+            peak_speed = peak_speed.max(cat.speed);
+            if now.distance(start) > 80.0 && now.distance(target) > 120.0 {
+                mid_flight_frames += 1;
+            }
+            prev = now;
+        }
+        assert!(max_step < 30.0, "{shake:?} teleported in one frame: max_step={max_step}");
+        assert!(peak_speed > 300.0, "{shake:?} should gallop back to cursor: peak_speed={peak_speed}");
+        assert!(mid_flight_frames >= 10, "{shake:?} arrived too abruptly: mid_flight_frames={mid_flight_frames}");
+        assert!(cat.screen().distance(target) < 48.0, "{shake:?} did not reach cursor: {:?}", cat.screen());
     }
+}
+
+#[test]
+fn custom_shake_action_plays_in_place_then_runs_to_pointer() {
+    use cat_cursor::{pet::Pet, signals::Shake};
+    let pet = Pet::open(std::path::Path::new("examples/pets/shiba")).unwrap();
+    let mut cat = Cat::new(Vec2::ZERO);
+    cat.set_manner(pet.manner.clone());
+    let dt = 1. / 60.;
+    let start = cat.screen();
+    cat.update(dt, Input { shake: Some(Shake::Gentle), ..Default::default() });
+    let far = Vec2::new(-640.0, 40.0);
+    // Shiba's custom shake action lasts 1.8s (108 frames): must stay planted for the whole spin.
+    for i in 1..=104 {
+        let point = far * (i as f32 / 24.0).min(1.0);
+        cat.update(dt, Input::at(point));
+        assert!(cat.screen().distance(start) < 0.5, "custom shake moved at frame {i}: {:?}", cat.screen());
+    }
+    let mut prev = cat.screen();
+    let mut max_step = 0.0_f32;
+    let mut peak_speed = 0.0_f32;
+    for _ in 0..110 {
+        cat.update(dt, Input::at(far));
+        let now = cat.screen();
+        max_step = max_step.max(now.distance(prev));
+        peak_speed = peak_speed.max(cat.speed);
+        prev = now;
+    }
+    assert!(max_step < 30.0, "custom shake teleported after finishing: max_step={max_step}");
+    assert!(peak_speed > 300.0, "custom shake should run to pointer: peak_speed={peak_speed}");
+    assert!(cat.screen().distance(far) < 48.0, "custom shake did not reach pointer: {:?}", cat.screen());
+}
+
+#[test]
+fn yarn_chase_returns_by_running_without_teleporting() {
+    let dt = 1. / 60.;
+    // 1. Finishing all yarn rallies far from the cursor must run back smoothly, never snap.
+    let mut cat = Cat::new(Vec2::new(80.0, 200.0));
+    cat.set_bounds(Vec2::new(0.0, 0.0), Vec2::new(900.0, 450.0));
+    cat.yarn_enabled = true;
+    cat.toss_yarn(Some(Vec2::new(620.0, 200.0)), Vec2::new(120.0, 0.0));
+
+    let ptr = Vec2::new(80.0, 200.0);
+    let mut prev = cat.screen();
+    let mut max_step = 0.0_f32;
+    let mut max_far = 0.0_f32;
+    let mut returned = false;
+    for _ in 0..420 {
+        cat.update(dt, Input::at(ptr));
+        let now = cat.screen();
+        max_step = max_step.max(now.distance(prev));
+        max_far = max_far.max(now.distance(ptr));
+        if max_far > 350.0 && now.distance(ptr) < 48.0 && cat.yarn.is_some_and(|y| !y.chasing) {
+            returned = true;
+            break;
+        }
+        prev = now;
+    }
+    assert!(max_far > 350.0, "cat should have chased the yarn far away: max_far={max_far}");
+    assert!(returned, "cat should return to the cursor after finishing yarn rallies");
+    assert!(max_step < 30.0, "cat teleported after yarn chase: max_step={max_step}");
+
+    // 2. Interrupting a yarn chase mid-sprint by moving the mouse must also run back smoothly.
+    let mut interrupted = Cat::new(Vec2::new(80.0, 200.0));
+    interrupted.set_bounds(Vec2::new(0.0, 0.0), Vec2::new(900.0, 450.0));
+    interrupted.yarn_enabled = true;
+    interrupted.toss_yarn(Some(Vec2::new(700.0, 200.0)), Vec2::new(60.0, 0.0));
+    for _ in 0..60 {
+        interrupted.update(dt, Input::at(ptr));
+    }
+    assert!(interrupted.screen().distance(ptr) > 300.0);
+    let mut prev = interrupted.screen();
+    let mut max_step = 0.0_f32;
+    let mut target = ptr;
+    for i in 0..120 {
+        if i < 20 {
+            target.x += 5.0;
+        }
+        interrupted.update(dt, Input::at(target));
+        let now = interrupted.screen();
+        max_step = max_step.max(now.distance(prev));
+        prev = now;
+    }
+    assert!(max_step < 30.0, "cat teleported when yarn chase was interrupted: max_step={max_step}");
+    assert!(interrupted.screen().distance(target) < 48.0, "cat did not reach pointer: {:?}", interrupted.screen());
+}
+
+#[test]
+fn screen_edges_drive_species_specific_climbing_hanging_clinging_and_clamping() {
+    use cat_cursor::{
+        cat::{ScreenBounds, SurfaceEdge},
+        pet::Pet,
+    };
+    let dt = 1. / 60.;
+    let bounds = ScreenBounds::all_edges(Vec2::ZERO, Vec2::new(1000.0, 700.0));
+
+    // 1. Default cat must NOT enter edge state while still in the middle of the screen;
+    //    it runs upright to the edge first, then latches once it arrives.
+    let black = Pet::built_in("black").unwrap();
+    let mut cat = Cat::new(Vec2::new(600.0, 350.0));
+    cat.set_manner(black.manner.clone());
+    cat.set_screen_bounds(bounds);
+
+    // Jump mouse straight to the left bezel while pet is still far away in the middle.
+    cat.update(dt, Input::at(Vec2::new(8.0, 350.0)));
+    assert_eq!(cat.surface_edge(), SurfaceEdge::Ground, "pet must not latch while still in the middle of the screen");
+    assert!(cat.screen().x > 300.0);
+
+    // After running to the left edge, it latches cleanly onto LeftWall.
+    for _ in 0..90 {
+        cat.update(dt, Input::at(Vec2::new(8.0, 320.0)));
+    }
+    assert_eq!(cat.surface_edge(), SurfaceEdge::LeftWall);
+    assert!(cat.screen().x >= 0.0 && cat.screen().x <= 16.0, "left wall x={}", cat.screen().x);
+    let fig = black.figure(&cat);
+    assert!(!fig.prims.is_empty() && !fig.overflowed);
+
+    // While latched on an edge, shakes (dizzy/purr), scrolling, loading, and long idle
+    // must NOT detach the pet or make it sleep/fall.
+    for i in 0..480 {
+        let shake = match i {
+            10 => Some(cat_cursor::signals::Shake::Gentle),
+            30 => Some(cat_cursor::signals::Shake::Hard),
+            _ => None,
+        };
+        let scroll = if i == 50 { 40.0 } else { 0.0 };
+        cat.update(
+            dt,
+            Input { pointer: Vec2::new(8.0, 320.0), shake, scroll, loading: i > 60 && i < 120, ..Default::default() },
+        );
+        assert_eq!(cat.surface_edge(), SurfaceEdge::LeftWall, "edge detached at frame {i}");
+        assert!(cat.dizzy < 0.01 && cat.fall < 0.01 && cat.purr < 0.01 && cat.ball < 0.01);
+        assert!(cat.sit < 0.05 && cat.sleep < 0.01);
+    }
+
+    // Climb along left wall up to the top ceiling -> transitions to Ceiling crawl once pet reaches corner.
+    for i in 1..=80 {
+        let p = Vec2::new(8.0, 320.0).lerp(Vec2::new(120.0, 6.0), i as f32 / 80.0);
+        cat.update(dt, Input::at(p));
+    }
+    for _ in 0..60 {
+        cat.update(dt, Input::at(Vec2::new(260.0, 6.0)));
+    }
+    assert_eq!(cat.surface_edge(), SurfaceEdge::Ceiling);
+    assert!(cat.screen().y >= 16.0 && cat.screen().y <= 36.0, "ceiling y={}", cat.screen().y);
+    let fig = black.figure(&cat);
+    assert!(!fig.prims.is_empty() && !fig.overflowed);
+
+    // Explicit `edge_idle = "drop"` still drops gracefully after `edge_drop_after` seconds.
+    let drop_pet = Pet::from_toml(
+        "dropper",
+        "format = 2\nname = \"Dropper\"\n[colors]\nfur = \"#222222\"\nline = \"#111111\"\neye = \"#eeeeee\"\nlid = \"#333333\"\n[habits]\nwall = \"climb\"\nceiling = \"crawl\"\nedge_idle = \"drop\"\nedge_drop_after = 2.0\n",
+    )
+    .unwrap();
+    let mut dropper = Cat::new(Vec2::new(260.0, 20.0));
+    dropper.set_manner(drop_pet.manner.clone());
+    dropper.set_screen_bounds(bounds);
+    for _ in 0..30 {
+        dropper.update(dt, Input::at(Vec2::new(260.0, 6.0)));
+    }
+    assert_eq!(dropper.surface_edge(), SurfaceEdge::Ceiling);
+    for _ in 0..150 {
+        dropper.update(dt, Input::at(Vec2::new(260.0, 6.0)));
+    }
+    assert_eq!(dropper.surface_edge(), SurfaceEdge::Ground, "explicit drop pet should release after edge_drop_after");
+
+    // 2. Monkey-style pet with `ceiling = "hang"` grips high overhead and stays upright.
+    let monkey_pet = Pet::from_toml(
+        "monkey",
+        "format = 2\nmorphology = \"biped\"\nname = \"Monkey\"\n[colors]\nfur = \"#8B5A2B\"\nline = \"#3A2010\"\neye = \"#222222\"\nlid = \"#5A3A1B\"\n[habits]\nwall = \"climb\"\nceiling = \"hang\"\nedge_idle = \"stay\"\n",
+    )
+    .unwrap();
+    let mut monkey = Cat::new(Vec2::new(400.0, 200.0));
+    monkey.set_manner(monkey_pet.manner.clone());
+    monkey.set_screen_bounds(bounds);
+    for _ in 0..90 {
+        monkey.update(dt, Input::at(Vec2::new(420.0, 5.0)));
+    }
+    assert_eq!(monkey.surface_edge(), SurfaceEdge::Ceiling);
+    assert!(monkey.pose.paws[0].y > 42.0 && monkey.pose.paws[1].y > 42.0, "monkey paws should grip top bar: {:?}", monkey.pose.paws);
+    assert!(!monkey_pet.figure(&monkey).overflowed);
+
+    // 3. Slime clings to right wall and stays latched indefinitely (`EdgeIdle::Stay`).
+    let slime_pet = Pet::open(std::path::Path::new("examples/pets/slime")).unwrap();
+    let mut slime = Cat::new(Vec2::new(600.0, 350.0));
+    slime.set_manner(slime_pet.manner.clone());
+    slime.set_screen_bounds(bounds);
+    for _ in 0..500 {
+        slime.update(dt, Input::at(Vec2::new(995.0, 350.0)));
+    }
+    assert_eq!(slime.surface_edge(), SurfaceEdge::RightWall, "slime should stay clung to wall");
+    assert!(!slime_pet.figure(&slime).overflowed);
+
+    // 4. Shiba (`wall = "none", ceiling = "none"`) stays grounded and clamped inside screen margins.
+    let shiba_pet = Pet::open(std::path::Path::new("examples/pets/shiba")).unwrap();
+    let mut shiba = Cat::new(Vec2::new(300.0, 300.0));
+    shiba.set_manner(shiba_pet.manner.clone());
+    shiba.set_screen_bounds(bounds);
+    for _ in 0..90 {
+        shiba.update(dt, Input::at(Vec2::new(2.0, 2.0)));
+    }
+    assert_eq!(shiba.surface_edge(), SurfaceEdge::Ground);
+    assert!(shiba.screen().x >= 40.0 && shiba.screen().y >= 50.0, "shiba clipped off edge: {:?}", shiba.screen());
+
+    // 5. Open inner multi-monitor seam (`left = false`) never latches onto a wall.
+    let mut open_left = bounds;
+    open_left.left = false;
+    let mut cross = Cat::new(Vec2::new(200.0, 350.0));
+    cross.set_manner(black.manner.clone());
+    cross.set_screen_bounds(open_left);
+    for _ in 0..90 {
+        cross.update(dt, Input::at(Vec2::new(4.0, 350.0)));
+    }
+    assert_eq!(cross.surface_edge(), SurfaceEdge::Ground, "shared inner monitor seam must not trigger wall climb");
 }
 
 #[test]

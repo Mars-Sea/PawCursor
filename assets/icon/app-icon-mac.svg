@@ -1,53 +1,337 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <linearGradient id="bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFDF9"/>
-      <stop offset="100%" stop-color="#F1ECE4"/>
-    </linearGradient>
-    <radialGradient id="catGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#4A1F06" stop-opacity="0.16"/>
-      <stop offset="65%" stop-color="#4A1F06" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#4A1F06" stop-opacity="0"/>
+    <!-- Primary volumetric ginger fur gradient -->
+    <radialGradient id="furBase" cx="46%" cy="28%" r="72%" fx="44%" fy="22%">
+      <stop offset="0%" stop-color="#FFD28A"/>
+      <stop offset="34%" stop-color="#FBA94C"/>
+      <stop offset="70%" stop-color="#EB8125"/>
+      <stop offset="92%" stop-color="#D46615"/>
+      <stop offset="100%" stop-color="#BE540C"/>
     </radialGradient>
-    <filter id="tileShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
-      <feDropShadow dx="0" dy="20" stdDeviation="24" flood-color="#11161D" flood-opacity="0.20"/>
+
+    <!-- Soft studio crown highlight dome -->
+    <radialGradient id="crownLight" cx="50%" cy="20%" r="52%">
+      <stop offset="0%" stop-color="#FFF4DA" stop-opacity="0.54"/>
+      <stop offset="55%" stop-color="#FFE2AC" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#FFE2AC" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Plush cheek highlight domes -->
+    <radialGradient id="cheekLightL" cx="30%" cy="58%" r="32%">
+      <stop offset="0%" stop-color="#FFE4B2" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFE4B2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cheekLightR" cx="70%" cy="58%" r="32%">
+      <stop offset="0%" stop-color="#FFE4B2" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFE4B2" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Lower jaw warm ambient shadow -->
+    <linearGradient id="jawShade" x1="512" y1="690" x2="512" y2="912" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A64308" stop-opacity="0"/>
+      <stop offset="70%" stop-color="#9A3B06" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#7D2D04" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Recessed peach-to-rose inner ear gradient -->
+    <linearGradient id="earInnerL" x1="210" y1="168" x2="310" y2="338" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE3D0"/>
+      <stop offset="48%" stop-color="#F6A088"/>
+      <stop offset="100%" stop-color="#DC6D62"/>
+    </linearGradient>
+    <linearGradient id="earInnerR" x1="814" y1="168" x2="714" y2="338" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE3D0"/>
+      <stop offset="48%" stop-color="#F6A088"/>
+      <stop offset="100%" stop-color="#DC6D62"/>
+    </linearGradient>
+
+    <!-- Rich sienna-to-amber tabby stripe gradient -->
+    <linearGradient id="tabbyStripe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#B84B0A"/>
+      <stop offset="65%" stop-color="#CE5D12"/>
+      <stop offset="100%" stop-color="#DE721D" stop-opacity="0.72"/>
+    </linearGradient>
+    <linearGradient id="cheekStripeL" x1="90" y1="0" x2="265" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B94E0B" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#D96E1B" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="cheekStripeR" x1="934" y1="0" x2="759" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B94E0B" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#D96E1B" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Silky feathered cream muzzle mask (seamless blend into ginger cheeks) -->
+    <radialGradient id="creamMask" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#FFFDF7" stop-opacity="0.98"/>
+      <stop offset="48%" stop-color="#FFF3E0" stop-opacity="0.86"/>
+      <stop offset="76%" stop-color="#FDE0B8" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#F6BA7C" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Plump dual whisker-pad pillows -->
+    <radialGradient id="padPillow" cx="48%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#FFFDF9"/>
+      <stop offset="68%" stop-color="#FFF3E2"/>
+      <stop offset="100%" stop-color="#F5D9B6"/>
+    </radialGradient>
+
+    <!-- Airbrushed peach-coral cheek blush -->
+    <radialGradient id="blush" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF7464" stop-opacity="0.38"/>
+      <stop offset="55%" stop-color="#FF8370" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FF8370" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Jewel-like eye sclera/limbal base -->
+    <radialGradient id="eyeBase" cx="50%" cy="54%" r="54%">
+      <stop offset="0%" stop-color="#351706"/>
+      <stop offset="62%" stop-color="#1E0C03"/>
+      <stop offset="88%" stop-color="#140702"/>
+      <stop offset="100%" stop-color="#0B0401"/>
+    </radialGradient>
+
+    <!-- Translucent luminous honey-amber lower iris glow -->
+    <radialGradient id="irisAmber" cx="50%" cy="77%" r="52%" fx="50%" fy="83%">
+      <stop offset="0%" stop-color="#FFE38A" stop-opacity="0.96"/>
+      <stop offset="38%" stop-color="#F4A32C" stop-opacity="0.84"/>
+      <stop offset="72%" stop-color="#B85A10" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#5E2705" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Crisp subtle corneal upper glass reflection -->
+    <linearGradient id="corneaGloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="58%" stop-color="#FFF7E6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Glossy sculpted coral-rose nose -->
+    <radialGradient id="noseGrad" cx="42%" cy="30%" r="72%">
+      <stop offset="0%" stop-color="#FFAEA5"/>
+      <stop offset="46%" stop-color="#F0736B"/>
+      <stop offset="88%" stop-color="#D4504D"/>
+      <stop offset="100%" stop-color="#B93E3C"/>
+    </radialGradient>
+
+    <!-- Tapered whisker silky gradients -->
+    <linearGradient id="whiskerL" x1="380" y1="0" x2="96" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6E6D2" stop-opacity="0.90"/>
+      <stop offset="62%" stop-color="#FFFBF4" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FFFBF4" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="whiskerR" x1="644" y1="0" x2="928" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6E6D2" stop-opacity="0.90"/>
+      <stop offset="62%" stop-color="#FFFBF4" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FFFBF4" stop-opacity="0.35"/>
+    </linearGradient>
+
+    <!-- Subtle top-half inner rim highlight -->
+    <linearGradient id="topRim" x1="512" y1="100" x2="512" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF8EA" stop-opacity="0.46"/>
+      <stop offset="48%" stop-color="#FFE6BC" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFE6BC" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Clean soft floating ambient shadow -->
+    <filter id="floatShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="0" dy="20" stdDeviation="22" flood-color="#281104" flood-opacity="0.22"/>
     </filter>
+
+    <!-- Soft Gaussian blur for volumetric shading & silky bounce light -->
+    <filter id="softBlur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+
+    <!-- Master organic head silhouette path -->
+    <path
+      id="headSilhouette"
+      d="M 196 368
+         C 146 270 134 156 182 114
+         C 228 74 326 124 396 218
+         C 434 205 472 198 512 198
+         C 552 198 590 205 628 218
+         C 698 124 796 74 842 114
+         C 890 156 878 270 828 368
+         C 886 434 926 514 928 594
+         C 943 620 944 646 922 668
+         C 930 696 918 724 892 742
+         C 844 846 704 904 512 904
+         C 320 904 180 846 132 742
+         C 106 724 94 696 102 668
+         C 80 646 81 620 96 594
+         C 98 514 138 434 196 368 Z"
+    />
+
+    <clipPath id="headClip">
+      <use href="#headSilhouette"/>
+    </clipPath>
+
+    <clipPath id="earClipL">
+      <path d="M 218 334 C 186 260 182 190 208 166 C 234 142 298 178 348 244 C 296 268 252 298 218 334 Z"/>
+    </clipPath>
+    <clipPath id="earClipR">
+      <path d="M 806 334 C 838 260 842 190 816 166 C 790 142 726 178 676 244 C 728 268 772 298 806 334 Z"/>
+    </clipPath>
   </defs>
 
-  <!-- Apple HIG proportioned squircle tile (824x824 centered in 1024x1024) -->
-  <g filter="url(#tileShadow)">
-    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
-    <rect x="103" y="103" width="818" height="818" rx="183" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="6"/>
-    <rect x="100" y="100" width="824" height="824" rx="186" stroke="#11161D" stroke-opacity="0.06" stroke-width="3"/>
-  </g>
+  <g filter="url(#floatShadow)">
+    <!-- 1. Base sculpted ginger head silhouette -->
+    <use href="#headSilhouette" fill="url(#furBase)"/>
 
-  <!-- Clean soft elliptical shadow under cat sticker (zero SVG filter box clipping) -->
-  <ellipse cx="512" cy="756" rx="225" ry="52" fill="url(#catGlow)"/>
+    <!-- 2. Clipped interior volumetric lighting, inner ears, tabby markings & silky cream muzzle -->
+    <g clip-path="url(#headClip)">
+      <ellipse cx="512" cy="316" rx="380" ry="230" fill="url(#crownLight)"/>
+      <ellipse cx="290" cy="600" rx="230" ry="185" fill="url(#cheekLightL)"/>
+      <ellipse cx="734" cy="600" rx="230" ry="185" fill="url(#cheekLightR)"/>
 
-  <!-- Signature PawCursor die-cut orange tabby sticker head -->
-  <g transform="translate(172, 174) scale(10.625)">
+      <!-- Subtle ambient occlusion under ear folds -->
+      <ellipse cx="272" cy="328" rx="92" ry="38" transform="rotate(-24 272 328)" fill="#A6440A" opacity="0.14" filter="url(#softBlur)"/>
+      <ellipse cx="752" cy="328" rx="92" ry="38" transform="rotate(24 752 328)" fill="#A6440A" opacity="0.14" filter="url(#softBlur)"/>
+
+      <!-- Recessed peach-rose inner ears with soft creamy ear fluff -->
+      <g>
+        <path d="M 218 334 C 186 260 182 190 208 166 C 234 142 298 178 348 244 C 296 268 252 298 218 334 Z" fill="url(#earInnerL)"/>
+        <g clip-path="url(#earClipL)">
+          <path d="M 192 178 C 228 156 294 194 344 260 L 366 232 C 306 160 228 124 188 156 Z" fill="#9E3B30" opacity="0.22" filter="url(#softBlur)"/>
+          <!-- Soft multi-strand creamy-white ear fluff wisps -->
+          <path d="M 206 344 C 224 298 254 270 294 256 C 266 280 248 306 240 336 C 260 306 286 284 322 276 C 294 298 274 322 264 346 C 282 324 304 308 336 300 C 312 320 296 338 286 356 Z" fill="#FFF7EA" opacity="0.90"/>
+        </g>
+      </g>
+      <g>
+        <path d="M 806 334 C 838 260 842 190 816 166 C 790 142 726 178 676 244 C 728 268 772 298 806 334 Z" fill="url(#earInnerR)"/>
+        <g clip-path="url(#earClipR)">
+          <path d="M 832 178 C 796 156 730 194 680 260 L 658 232 C 718 160 796 124 836 156 Z" fill="#9E3B30" opacity="0.22" filter="url(#softBlur)"/>
+          <path d="M 818 344 C 800 298 770 270 730 256 C 758 280 776 306 784 336 C 764 306 738 284 702 276 C 730 298 750 322 760 346 C 742 324 720 308 688 300 C 712 320 728 338 738 356 Z" fill="#FFF7EA" opacity="0.90"/>
+        </g>
+      </g>
+
+      <!-- Organic 5-element forehead tabby M-mark -->
+      <g>
+        <path d="M 512 184 C 534 184 540 260 530 344 C 526 376 498 376 494 344 C 484 260 490 184 512 184 Z" fill="url(#tabbyStripe)" opacity="0.92"/>
+        <path d="M 418 198 C 438 192 458 254 462 322 C 464 348 442 354 432 330 C 412 278 400 204 418 198 Z" fill="url(#tabbyStripe)" opacity="0.88"/>
+        <path d="M 606 198 C 586 192 566 254 562 322 C 560 348 582 354 592 330 C 612 278 624 204 606 198 Z" fill="url(#tabbyStripe)" opacity="0.88"/>
+        <path d="M 358 236 C 374 232 390 278 394 322 C 395 338 380 342 372 328 C 356 296 344 240 358 236 Z" fill="url(#tabbyStripe)" opacity="0.58"/>
+        <path d="M 666 236 C 650 232 634 278 630 322 C 629 338 644 342 652 328 C 668 296 680 240 666 236 Z" fill="url(#tabbyStripe)" opacity="0.58"/>
+      </g>
+
+      <!-- Graceful curved cheek tabby stripes -->
+      <path d="M 86 526 C 140 520 206 534 246 558 C 258 566 252 582 236 581 C 194 576 134 574 86 572 Z" fill="url(#cheekStripeL)"/>
+      <path d="M 82 612 C 138 606 202 612 238 628 C 250 634 246 650 230 651 C 190 652 134 656 84 658 Z" fill="url(#cheekStripeL)" opacity="0.80"/>
+      <path d="M 938 526 C 884 520 818 534 778 558 C 766 566 772 582 788 581 C 830 576 890 574 938 572 Z" fill="url(#cheekStripeR)"/>
+      <path d="M 942 612 C 886 606 822 612 786 628 C 774 634 778 650 794 651 C 834 652 890 656 940 658 Z" fill="url(#cheekStripeR)" opacity="0.80"/>
+
+      <!-- Silky feathered cream lower muzzle & chin coat -->
+      <ellipse cx="512" cy="718" rx="304" ry="192" fill="url(#creamMask)"/>
+      <ellipse cx="512" cy="542" rx="46" ry="74" fill="#FFF3DC" opacity="0.40" filter="url(#softBlur)"/>
+
+      <!-- Warm lower jaw ambient shading & silky feathered upward rim bounce -->
+      <rect x="80" y="690" width="864" height="230" fill="url(#jawShade)"/>
+      <path d="M 240 854 C 350 906 674 906 784 854" stroke="#FFE9C2" stroke-opacity="0.34" stroke-width="26" stroke-linecap="round" fill="none" filter="url(#softBlur)"/>
+
+      <!-- Subtle sunlit top inner rim -->
+      <use href="#headSilhouette" stroke="url(#topRim)" stroke-width="10" stroke-linejoin="round"/>
+    </g>
+
+    <!-- 3. Ultra-fine optical contour for crisp separation on all backgrounds -->
+    <use href="#headSilhouette" stroke="#8A3A09" stroke-opacity="0.18" stroke-width="4" stroke-linejoin="round"/>
+
+    <!-- 4. Expressive cream tabby eyebrow spots -->
+    <ellipse cx="364" cy="414" rx="30" ry="14" transform="rotate(-8 364 414)" fill="#FFF2D6" opacity="0.78"/>
+    <ellipse cx="660" cy="414" rx="30" ry="14" transform="rotate(8 660 414)" fill="#FFF2D6" opacity="0.78"/>
+
+    <!-- 5. Airbrushed rosy cheek blushes -->
+    <ellipse cx="256" cy="642" rx="78" ry="48" fill="url(#blush)"/>
+    <ellipse cx="768" cy="642" rx="78" ry="48" fill="url(#blush)"/>
+
+    <!-- 6. Jewel-like multi-layered soulful eyes -->
+    <!-- Left Eye -->
+    <g>
+      <ellipse cx="352" cy="540" rx="76" ry="80" fill="#8C3607" opacity="0.13"/>
+      <path d="M 294 576 C 322 612 384 612 412 576" stroke="#FFF4DF" stroke-opacity="0.62" stroke-width="10" stroke-linecap="round" fill="none"/>
+      <path d="M 282 522 C 266 516 254 508 244 498" stroke="#A6440A" stroke-opacity="0.44" stroke-width="8.5" stroke-linecap="round"/>
+
+      <ellipse cx="352" cy="530" rx="70" ry="76" fill="url(#eyeBase)"/>
+      <ellipse cx="352" cy="542" rx="58" ry="56" fill="url(#irisAmber)"/>
+      <ellipse cx="354" cy="527" rx="41" ry="46" fill="#100602"/>
+      <path d="M 298 514 C 306 474 330 462 352 462 C 374 462 398 474 406 514 C 386 500 370 494 352 494 C 334 494 318 500 298 514 Z" fill="url(#corneaGloss)"/>
+      <ellipse cx="323" cy="495" rx="22" ry="18" transform="rotate(-22 323 495)" fill="#FFFFFF"/>
+      <circle cx="382" cy="564" r="9.5" fill="#FFF8E6" opacity="0.94"/>
+      <circle cx="308" cy="526" r="4.8" fill="#FFFFFF" opacity="0.72"/>
+      <path d="M 276 514 C 288 456 322 446 356 448 C 392 450 416 472 424 508" stroke="#220D04" stroke-width="13" stroke-linecap="round" fill="none"/>
+    </g>
+
+    <!-- Right Eye -->
+    <g>
+      <ellipse cx="672" cy="540" rx="76" ry="80" fill="#8C3607" opacity="0.13"/>
+      <path d="M 612 576 C 640 612 702 612 730 576" stroke="#FFF4DF" stroke-opacity="0.62" stroke-width="10" stroke-linecap="round" fill="none"/>
+      <path d="M 742 522 C 758 516 770 508 780 498" stroke="#A6440A" stroke-opacity="0.44" stroke-width="8.5" stroke-linecap="round"/>
+
+      <ellipse cx="672" cy="530" rx="70" ry="76" fill="url(#eyeBase)"/>
+      <ellipse cx="672" cy="542" rx="58" ry="56" fill="url(#irisAmber)"/>
+      <ellipse cx="670" cy="527" rx="41" ry="46" fill="#100602"/>
+      <path d="M 618 514 C 626 474 650 462 672 462 C 694 462 718 474 726 514 C 706 500 690 494 672 494 C 654 494 638 500 618 514 Z" fill="url(#corneaGloss)"/>
+      <ellipse cx="643" cy="495" rx="22" ry="18" transform="rotate(-22 643 495)" fill="#FFFFFF"/>
+      <circle cx="702" cy="564" r="9.5" fill="#FFF8E6" opacity="0.94"/>
+      <circle cx="628" cy="526" r="4.8" fill="#FFFFFF" opacity="0.72"/>
+      <path d="M 748 514 C 736 456 702 446 668 448 C 632 450 608 472 600 508" stroke="#220D04" stroke-width="13" stroke-linecap="round" fill="none"/>
+    </g>
+
+    <!-- 7. Plump 3D cream whisker pads, rosy mouth peek & sculpted coral nose -->
+    <ellipse cx="456" cy="706" rx="64" ry="34" fill="#B85C1C" opacity="0.15" filter="url(#softBlur)"/>
+    <ellipse cx="568" cy="706" rx="64" ry="34" fill="#B85C1C" opacity="0.15" filter="url(#softBlur)"/>
+    <ellipse cx="454" cy="680" rx="64" ry="46" fill="url(#padPillow)"/>
+    <ellipse cx="570" cy="680" rx="64" ry="46" fill="url(#padPillow)"/>
+
+    <g fill="#C67B44" opacity="0.46">
+      <circle cx="422" cy="672" r="4.2"/>
+      <circle cx="444" cy="684" r="4.2"/>
+      <circle cx="418" cy="696" r="3.8"/>
+      <circle cx="602" cy="672" r="4.2"/>
+      <circle cx="580" cy="684" r="4.2"/>
+      <circle cx="606" cy="696" r="3.8"/>
+    </g>
+
+    <!-- Sweet coral-pink mouth peek -->
+    <path d="M 488 700 C 494 726 530 726 536 700 C 524 694 500 694 488 700 Z" fill="#F07B76" opacity="0.92"/>
+    <ellipse cx="512" cy="712" rx="14" ry="6" fill="#FFAFA9" opacity="0.58"/>
+
+    <!-- Refined dainty cat w-smile -->
     <path
-      d="M14.5 26.5 L12.5 11.5 C12.2 9.4 14.5 8.1 16.3 9.2 L26.5 16.2 C30 15.2 34 15.2 37.5 16.2 L47.7 9.2 C49.5 8.1 51.8 9.4 51.5 11.5 L49.5 26.5 C53 31.2 54.4 37.6 52.8 43.4 C50.5 51.4 42.2 56.5 32 56.5 C21.8 56.5 13.5 51.4 11.2 43.4 C9.6 37.6 11 31.2 14.5 26.5 Z"
-      fill="#F6F6F3"
-      stroke="#F6F6F3"
-      stroke-width="5.5"
+      d="M 438 686 C 454 718 498 714 512 680 C 526 714 570 718 586 686"
+      stroke="#5A250A"
+      stroke-width="15"
+      stroke-linecap="round"
       stroke-linejoin="round"
+      fill="none"
     />
+    <path d="M 512 652 L 512 682" stroke="#5A250A" stroke-width="13.5" stroke-linecap="round"/>
+
+    <!-- Sculpted glossy coral-rose nose -->
+    <ellipse cx="512" cy="642" rx="34" ry="18" fill="#8C3128" opacity="0.18"/>
     <path
-      d="M14.5 26.5 L12.5 11.5 C12.2 9.4 14.5 8.1 16.3 9.2 L26.5 16.2 C30 15.2 34 15.2 37.5 16.2 L47.7 9.2 C49.5 8.1 51.8 9.4 51.5 11.5 L49.5 26.5 C53 31.2 54.4 37.6 52.8 43.4 C50.5 51.4 42.2 56.5 32 56.5 C21.8 56.5 13.5 51.4 11.2 43.4 C9.6 37.6 11 31.2 14.5 26.5 Z"
-      fill="#EE8E35"
+      d="M 474 618 C 474 604 489 598 512 598 C 535 598 550 604 550 618 C 550 633 526 656 512 656 C 498 656 474 633 474 618 Z"
+      fill="url(#noseGrad)"
     />
-    <path d="M27.2 16.2 L29 24.4" stroke="#C55F14" stroke-width="2.6" stroke-linecap="round"/>
-    <path d="M32 15.4 L32 25.2" stroke="#C55F14" stroke-width="2.8" stroke-linecap="round"/>
-    <path d="M36.8 16.2 L35 24.4" stroke="#C55F14" stroke-width="2.6" stroke-linecap="round"/>
-    <path d="M12.8 36.8 L19.2 38.2 M13.4 42.2 L19.2 42.4" stroke="#C55F14" stroke-width="2.3" stroke-linecap="round"/>
-    <path d="M51.2 36.8 L44.8 38.2 M50.6 42.2 L44.8 42.4" stroke="#C55F14" stroke-width="2.3" stroke-linecap="round"/>
-    <circle cx="24" cy="36.2" r="4.6" fill="#FFF3D6"/>
-    <circle cx="40" cy="36.2" r="4.6" fill="#FFF3D6"/>
-    <circle cx="24.6" cy="36.2" r="2.5" fill="#1D0D04"/>
-    <circle cx="40.6" cy="36.2" r="2.5" fill="#1D0D04"/>
-    <circle cx="23.2" cy="34.8" r="1.05" fill="#FFFFFF"/>
-    <circle cx="39.2" cy="34.8" r="1.05" fill="#FFFFFF"/>
-    <path d="M29.6 43.2 Q32 45.4 34.4 43.2" stroke="#4A1F06" stroke-width="2.1" stroke-linecap="round" fill="none"/>
+    <ellipse cx="496" cy="630" rx="5.5" ry="3.2" transform="rotate(24 496 630)" fill="#9E3330" opacity="0.48"/>
+    <ellipse cx="528" cy="630" rx="5.5" ry="3.2" transform="rotate(-24 528 630)" fill="#9E3330" opacity="0.48"/>
+    <ellipse cx="501" cy="613" rx="14" ry="6.5" transform="rotate(-8 501 613)" fill="#FFE8E4" opacity="0.90"/>
+
+    <!-- 8. Gracefully tapered silky whiskers (thick root -> razor-fine needle tip) -->
+    <!-- Soft warm shadow under whiskers inside cheeks -->
+    <g fill="#944614" opacity="0.20">
+      <path d="M 384 667 Q 238 646 116 660 Q 238 655 384 676 Z"/>
+      <path d="M 382 695 Q 236 694 112 720 Q 236 704 382 704 Z"/>
+      <path d="M 640 667 Q 786 646 908 660 Q 786 655 640 676 Z"/>
+      <path d="M 642 695 Q 788 694 912 720 Q 788 704 642 704 Z"/>
+    </g>
+    <!-- Silky ivory tapered whiskers -->
+    <g fill="url(#whiskerL)">
+      <path d="M 384 662 Q 238 642 110 656 Q 238 650 384 671 Z"/>
+      <path d="M 382 690 Q 236 690 106 718 Q 236 699 382 699 Z"/>
+    </g>
+    <g fill="url(#whiskerR)">
+      <path d="M 640 662 Q 786 642 914 656 Q 786 650 640 671 Z"/>
+      <path d="M 642 690 Q 788 690 918 718 Q 788 699 642 699 Z"/>
+    </g>
   </g>
 </svg>

@@ -117,8 +117,15 @@ up = 0                 # -10 到 10
 sit_after = 6          # 静止多久开始坐下，1 到 3600 秒
 lie_after = 13         # 必须大于 sit_after
 sleep_after = 40       # 必须大于 lie_after，最多 7200 秒
-gait = "step"          # step 走和跑，hop 像兔子那样跳
+gait = "step"          # step 走和跑，hop 像兔子那样跳，float 悬浮，glide 滑行
+# 屏幕外边缘习性（均可省略，省略时按 morphology + gait 自动推导；双屏内侧拼接边自由穿过）
+wall = "climb"         # 左右边框：climb 爬墙/爬树，cling 黏附滑行，hover 贴边悬停，none 仅防裁切
+ceiling = "crawl"      # 顶部边框：crawl 四肢倒爬，hang 双前爪吊行摆荡，cling 黏附顶面，hover 顶部悬停，none 仅防裁切
+edge_idle = "drop"     # 边缘静止：drop 抓几秒后松手落回桌面，stay 持续贴边/倒挂，hover 悬停
+edge_drop_after = 5.5  # edge_idle = "drop" 时静止多少秒松手落下，0.5 到 60 秒
 ```
+
+> 屏幕边缘习性选择原则：有真实动物原型时按习性选（如猫科 `climb + crawl + drop`、猴/树懒 `climb + hang + drop/stay`、犬/企鹅/兔 `none + none`、鸟 `hover + hover + hover`）；虚拟/幻想生物按材质与物理设定选（果冻/黏液/流体 → `cling + cling + stay`，翼/灵体/漂浮 → `hover + hover + hover`，敏捷利爪兽 → `climb + crawl`，长臂灵巧体 → `climb + hang`，厚重陆行或拿不准时保守选 `none`）。
 
 ### 运动与微动作（可选）
 

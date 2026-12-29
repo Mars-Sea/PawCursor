@@ -3,6 +3,8 @@
 mod app;
 mod cli;
 mod intro;
+#[cfg(feature = "perf")]
+mod perf;
 mod pets;
 mod platform;
 mod settings;

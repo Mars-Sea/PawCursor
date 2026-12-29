@@ -13,7 +13,7 @@ use objc2_core_graphics::{
     CGEventSourceStateID, CGEventType, CGGetDisplaysWithPoint, CGMainDisplayID, CGMouseButton,
     CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption,
     kCGMainMenuWindowLevel, kCGNullWindowID, kCGPopUpMenuWindowLevel, kCGWindowAlpha, kCGWindowBounds,
-    kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowOwnerPID,
+    kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSPoint, NSString};
 use std::{
@@ -92,6 +92,10 @@ fn render_launch_agent_plist(exe: &str) -> String {
 <dict>
   <key>Label</key>
   <string>{AUTOSTART_LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>{AUTOSTART_LABEL}</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
     <string>{escaped}</string>
@@ -370,7 +374,9 @@ pub fn is_fullscreen(at: DVec2) -> bool {
         return false;
     };
     let own_pid = std::process::id() as i32;
-    let regular_pids = regular_app_pids(own_pid);
+    // Reading activationPolicy can synchronously query LaunchServices for
+    // every running app. Share one list within this probe only, if needed.
+    let mut regular_pids = None;
     let mut has_menubar = false;
     let mut has_below_notch_cover = false;
 
@@ -426,20 +432,22 @@ pub fn is_fullscreen(at: DVec2) -> bool {
             continue;
         }
 
+        let full = covers_display(rect, display_bounds);
+        if !full && !covers_below_notch(rect, display_bounds) {
+            continue;
+        }
         let pid = unsafe {
             let ptr = dict.value(ptr::from_ref(kCGWindowOwnerPID).cast());
             (!ptr.is_null()).then(|| &*ptr.cast::<CFNumber>()).and_then(CFNumber::as_i32)
         };
-        if !pid.is_some_and(|pid| regular_pids.contains(&pid)) {
+        let Some(pid) = pid else { continue };
+        if !regular_pids.get_or_insert_with(|| regular_app_pids(own_pid)).contains(&pid) {
             continue;
         }
-
-        if covers_display(rect, display_bounds) {
+        if full {
             return true;
         }
-        if covers_below_notch(rect, display_bounds) {
-            has_below_notch_cover = true;
-        }
+        has_below_notch_cover = true;
     }
 
     has_below_notch_cover && !has_menubar
@@ -754,12 +762,425 @@ fn signature(cursor: &NSCursor) -> (i64, i64, i64, i64, usize) {
     (sx, sy, sw, sh, bytes)
 }
 
+/// How long to keep the system cursor visible after detecting synthetic (non-HID)
+/// mouse input from a remote desktop host.
+const REMOTE_INPUT_HOLD: Duration = Duration::from_secs(20);
+/// How long to hold after an active remote-session overlay window disappears.
+const REMOTE_OVERLAY_HOLD: Duration = Duration::from_secs(3);
+/// How long to pause cursor hiding after the frozen-cursor circuit breaker trips.
+const FREEZE_BREAKER_HOLD: Duration = Duration::from_secs(45);
+/// Escalated pause when the circuit breaker trips again shortly after resuming.
+const FREEZE_BREAKER_ESCALATED: Duration = Duration::from_secs(120);
+/// Window in which a second circuit-breaker trip escalates to the longer hold.
+const FREEZE_ESCALATION_WINDOW: Duration = Duration::from_secs(180);
+/// How long to back off when the system or remote daemon repeatedly unhides the cursor.
+const VISIBILITY_FIGHT_HOLD: Duration = Duration::from_secs(10);
+/// Time window for counting repeated visibility bounces.
+const VISIBILITY_FIGHT_WINDOW: Duration = Duration::from_secs(2);
+/// How long a remote-app frozen-click probe pauses hiding so the mouse can recover.
+const CLICK_PROBE_HOLD: Duration = Duration::from_secs(15);
+/// Minimum spacing between distinct click bursts so fast double-clicks never trigger the probe.
+const CLICK_BURST_GAP: Duration = Duration::from_millis(450);
+/// Sustained pure hardware HID motion required to end a synthetic-input pause early.
+const LOCAL_HID_RECOVERY: Duration = Duration::from_secs(2);
+/// How often to scan `NSWorkspace` / `CGWindowList` for remote desktop hosts and overlays.
+const REMOTE_ENV_CHECK: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EventCounters {
+    combined_moves: u32,
+    hid_moves: u32,
+    combined_clicks: u32,
+    hid_clicks: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RemoteEnv {
+    host_app_running: bool,
+    session_overlay_active: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GuardSample {
+    now: Instant,
+    counters: EventCounters,
+    pointer: Option<DVec2>,
+    pointer_in_interior: bool,
+    cursor_hidden: bool,
+    cursor_bounced_visible: bool,
+    remote_env: RemoteEnv,
+}
+
+fn event_counters() -> EventCounters {
+    let count = |state, kind| CGEventSource::counter_for_event_type(state, kind);
+    // Read CombinedSessionState BEFORE HIDSystemState so a physical HID event
+    // arriving between the two reads increases `hid` relative to `combined`
+    // (`combined_delta <= hid_delta`) instead of fabricating positive synthetic excess.
+    let combined_moves = count(CGEventSourceStateID::CombinedSessionState, CGEventType::MouseMoved)
+        .wrapping_add(count(CGEventSourceStateID::CombinedSessionState, CGEventType::LeftMouseDragged))
+        .wrapping_add(count(CGEventSourceStateID::CombinedSessionState, CGEventType::RightMouseDragged));
+    let combined_clicks = count(CGEventSourceStateID::CombinedSessionState, CGEventType::LeftMouseDown)
+        .wrapping_add(count(CGEventSourceStateID::CombinedSessionState, CGEventType::RightMouseDown));
+
+    let hid_moves = count(CGEventSourceStateID::HIDSystemState, CGEventType::MouseMoved)
+        .wrapping_add(count(CGEventSourceStateID::HIDSystemState, CGEventType::LeftMouseDragged))
+        .wrapping_add(count(CGEventSourceStateID::HIDSystemState, CGEventType::RightMouseDragged));
+    let hid_clicks = count(CGEventSourceStateID::HIDSystemState, CGEventType::LeftMouseDown)
+        .wrapping_add(count(CGEventSourceStateID::HIDSystemState, CGEventType::RightMouseDown));
+
+    EventCounters { combined_moves, hid_moves, combined_clicks, hid_clicks }
+}
+
+fn pointer_in_display_interior(at: DVec2) -> bool {
+    const EDGE_MARGIN: f64 = 4.0;
+    let bounds = CGDisplayBounds(display_at(at));
+    if bounds.size.width <= EDGE_MARGIN * 2.0 || bounds.size.height <= EDGE_MARGIN * 2.0 {
+        return false;
+    }
+    at.x >= bounds.origin.x + EDGE_MARGIN
+        && at.x <= bounds.origin.x + bounds.size.width - EDGE_MARGIN
+        && at.y >= bounds.origin.y + EDGE_MARGIN
+        && at.y <= bounds.origin.y + bounds.size.height - EDGE_MARGIN
+}
+
+fn is_remote_host_name(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "uuremote",
+        "gameviewer",
+        "uu远程",
+        "todesk",
+        "sunlogin",
+        "向日葵",
+        "rustdesk",
+        "parsec",
+        "anydesk",
+        "teamviewer",
+        "raylink",
+        "splashtop",
+        "jumpdesktop",
+        "screensharingd",
+        "com.apple.screensharing",
+        "com.apple.remotemanagement",
+        "ardagent",
+        "realvnc",
+        "vncserver",
+        "remoting_me2me",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_remote_overlay_layer(layer: i32) -> bool {
+    // Exclude normal windows (<= 0), Dock (20), Menubar (24), status-bar tray icons (25),
+    // popup menus (101..=105), and our own overlay layer (2001).
+    const DOCK_WINDOW_LEVEL: i32 = 20;
+    const STATUS_WINDOW_LEVEL: i32 = 25;
+    layer > 0
+        && layer != DOCK_WINDOW_LEVEL
+        && layer != kCGMainMenuWindowLevel
+        && layer != STATUS_WINDOW_LEVEL
+        && !is_popup_menu_layer(layer)
+        && layer < LEVEL as i32
+}
+
+fn probe_remote_env() -> RemoteEnv {
+    let mut host_pids = Vec::new();
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        let bundle_match = app.bundleIdentifier().is_some_and(|id| is_remote_host_name(&id.to_string()));
+        let name_match =
+            !bundle_match && app.localizedName().is_some_and(|name| is_remote_host_name(&name.to_string()));
+        if bundle_match || name_match {
+            host_pids.push(app.processIdentifier());
+        }
+    }
+    let host_app_running = !host_pids.is_empty();
+    let mut session_overlay_active = false;
+
+    let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    if let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) {
+        for i in 0..list.count() {
+            // SAFETY: `CGWindowListCopyWindowInfo` returns a CFArray of CFDictionary entries.
+            let dict_ptr = unsafe { list.value_at_index(i) };
+            if dict_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: Each element is a valid CFDictionary for the lifetime of `list`.
+            let dict: &CFDictionary = unsafe { &*dict_ptr.cast() };
+
+            let layer = unsafe {
+                let ptr = dict.value(ptr::from_ref(kCGWindowLayer).cast());
+                (!ptr.is_null()).then(|| &*ptr.cast::<CFNumber>()).and_then(CFNumber::as_i32)
+            };
+            let Some(layer) = layer else { continue };
+            if !is_remote_overlay_layer(layer) {
+                continue;
+            }
+
+            let onscreen = unsafe {
+                let ptr = dict.value(ptr::from_ref(kCGWindowIsOnscreen).cast());
+                ptr.is_null() || (&*ptr.cast::<CFBoolean>()).as_bool()
+            };
+            if !onscreen {
+                continue;
+            }
+
+            let alpha = unsafe {
+                let ptr = dict.value(ptr::from_ref(kCGWindowAlpha).cast());
+                if ptr.is_null() { 1.0 } else { (&*ptr.cast::<CFNumber>()).as_f64().unwrap_or(1.0) }
+            };
+            if alpha <= 0.01 {
+                continue;
+            }
+
+            let pid_match = unsafe {
+                let ptr = dict.value(ptr::from_ref(kCGWindowOwnerPID).cast());
+                (!ptr.is_null())
+                    .then(|| &*ptr.cast::<CFNumber>())
+                    .and_then(CFNumber::as_i32)
+                    .is_some_and(|pid| host_pids.contains(&pid))
+            };
+            let owner_match = pid_match
+                || unsafe {
+                    let ptr = dict.value(ptr::from_ref(kCGWindowOwnerName).cast());
+                    (!ptr.is_null())
+                        .then(|| &*ptr.cast::<CFString>())
+                        .is_some_and(|s| is_remote_host_name(&s.to_string()))
+                };
+            if !owner_match {
+                continue;
+            }
+
+            let big_enough = unsafe {
+                let ptr = dict.value(ptr::from_ref(kCGWindowBounds).cast());
+                if ptr.is_null() {
+                    false
+                } else {
+                    let mut rect = CGRect::default();
+                    let bounds_dict: &CFDictionary = &*ptr.cast();
+                    CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect)
+                        && rect.size.width >= 16.0
+                        && rect.size.height >= 16.0
+                }
+            };
+            if big_enough {
+                session_overlay_active = true;
+                break;
+            }
+        }
+    }
+
+    RemoteEnv { host_app_running, session_overlay_active }
+}
+
+/// Guards `CGDisplayHideCursor` against breaking remote-desktop cursor tracking
+/// (e.g., UU Remote switching into relative/game mouse mode when the host cursor
+/// becomes hidden) and trips a circuit breaker if cursor motion freezes while hidden.
+#[derive(Default)]
+struct CursorGuard {
+    last_counters: Option<EventCounters>,
+    last_pointer: Option<DVec2>,
+    /// Running signed excess of combined over HID events; cancels 1-event read-order skew.
+    move_excess: i32,
+    click_excess: i32,
+    /// Consecutive ticks / total `MouseMoved` events received while pointer stayed frozen.
+    frozen_move_ticks: u32,
+    frozen_move_events: u32,
+    /// Distinct frozen click bursts while a remote desktop host app is running.
+    frozen_click_bursts: u32,
+    frozen_click_first: Option<Instant>,
+    frozen_click_last: Option<Instant>,
+    /// Recent timestamps where the cursor bounced back to visible while we thought it was hidden.
+    bounce_times: [Option<Instant>; 4],
+    bounce_index: usize,
+    /// Earliest time cursor hiding may resume.
+    suspended_until: Option<Instant>,
+    /// Whether the active suspension was triggered solely by synthetic remote input
+    /// (allowing faster recovery once sustained local physical HID input resumes).
+    recoverable_by_local_hid: bool,
+    local_hid_since: Option<Instant>,
+    local_hid_ticks: u32,
+    last_breaker_trip: Option<Instant>,
+    env: RemoteEnv,
+    env_checked: Option<Instant>,
+}
+
+impl CursorGuard {
+    fn suspend(&mut self, until: Instant, recoverable_by_local_hid: bool) {
+        let fresh = self.suspended_until.is_none();
+        if self.suspended_until.is_none_or(|prev| until > prev) {
+            self.suspended_until = Some(until);
+        }
+        if !recoverable_by_local_hid {
+            self.recoverable_by_local_hid = false;
+        } else if fresh {
+            self.recoverable_by_local_hid = true;
+        }
+        self.local_hid_since = None;
+        self.local_hid_ticks = 0;
+    }
+
+    fn reset_frozen(&mut self) {
+        self.frozen_move_ticks = 0;
+        self.frozen_move_events = 0;
+        self.frozen_click_bursts = 0;
+        self.frozen_click_first = None;
+        self.frozen_click_last = None;
+    }
+
+    fn trip_breaker(&mut self, now: Instant) {
+        let escalated =
+            self.last_breaker_trip.is_some_and(|t| now.saturating_duration_since(t) <= FREEZE_ESCALATION_WINDOW);
+        self.last_breaker_trip = Some(now);
+        let hold = if escalated { FREEZE_BREAKER_ESCALATED } else { FREEZE_BREAKER_HOLD };
+        self.suspend(now + hold, false);
+        self.reset_frozen();
+    }
+
+    fn observe(&mut self, sample: GuardSample) -> bool {
+        let now = sample.now;
+        if self.suspended_until.is_some_and(|until| now >= until) {
+            self.suspended_until = None;
+            self.recoverable_by_local_hid = false;
+        }
+
+        // Layer 1B: Active remote-desktop floating HUD / privacy overlay window.
+        if sample.remote_env.session_overlay_active {
+            self.suspend(now + REMOTE_OVERLAY_HOLD, false);
+        }
+
+        let pointer_moved = match (self.last_pointer, sample.pointer) {
+            (Some(prev), Some(curr)) => prev.distance(curr) >= 0.5,
+            _ => false,
+        };
+        if pointer_moved || !sample.cursor_hidden {
+            self.reset_frozen();
+        }
+
+        if let Some(prev) = self.last_counters {
+            let c_move = sample.counters.combined_moves.wrapping_sub(prev.combined_moves);
+            let h_move = sample.counters.hid_moves.wrapping_sub(prev.hid_moves);
+            let c_click = sample.counters.combined_clicks.wrapping_sub(prev.combined_clicks);
+            let h_click = sample.counters.hid_clicks.wrapping_sub(prev.hid_clicks);
+
+            // Layer 1A: Synthetic (non-HID) remote mouse input detection.
+            // Signed excess naturally cancels a 1-event read-order skew across adjacent samples.
+            let move_diff = (c_move as i64 - h_move as i64).clamp(-4, 16) as i32;
+            let click_diff = (c_click as i64 - h_click as i64).clamp(-4, 16) as i32;
+            self.move_excess = (self.move_excess + move_diff).clamp(-4, 16);
+            self.click_excess = (self.click_excess + click_diff).clamp(-4, 16);
+
+            let synthetic_move = c_move > h_move && h_move == 0 && self.move_excess >= 2;
+            let synthetic_click = c_click > h_click && h_click == 0 && self.click_excess >= 1;
+            if synthetic_move || synthetic_click {
+                self.move_excess = 0;
+                self.click_excess = 0;
+                self.suspend(now + REMOTE_INPUT_HOLD, !sample.remote_env.session_overlay_active);
+            } else {
+                // Only clear residual negative read-order skew on balanced ticks so a
+                // 1-event catch-up on the next tick is cancelled rather than misread.
+                if c_move == h_move && self.move_excess < 0 {
+                    self.move_excess = 0;
+                }
+                if c_click == h_click && self.click_excess < 0 {
+                    self.click_excess = 0;
+                }
+                if h_move > 0
+                    && c_move <= h_move
+                    && c_click <= h_click
+                    && self.suspended_until.is_some()
+                    && self.recoverable_by_local_hid
+                    && !sample.remote_env.session_overlay_active
+                    && pointer_moved
+                {
+                    let since = *self.local_hid_since.get_or_insert(now);
+                    self.local_hid_ticks = self.local_hid_ticks.saturating_add(1);
+                    if self.local_hid_ticks >= 4 && now.saturating_duration_since(since) >= LOCAL_HID_RECOVERY {
+                        self.suspended_until = None;
+                        self.recoverable_by_local_hid = false;
+                        self.local_hid_since = None;
+                        self.local_hid_ticks = 0;
+                    }
+                }
+            }
+
+            // Layer 2A: Frozen-cursor circuit breaker.
+            // Repeated `MouseMoved` events arriving while `CGEvent::location` stays frozen
+            // inside the display interior indicates relative/locked cursor mode.
+            if sample.cursor_hidden && !pointer_moved && sample.pointer_in_interior && c_move > 0 {
+                self.frozen_move_ticks = self.frozen_move_ticks.saturating_add(1);
+                self.frozen_move_events = self.frozen_move_events.saturating_add(c_move);
+                if self.frozen_move_ticks >= 2 && self.frozen_move_events >= 4 {
+                    self.trip_breaker(now);
+                }
+            }
+
+            // Layer 2C: Remote-app-aware frozen-click recovery probe.
+            // If a remote host app is running and repeated separate click bursts arrive
+            // with zero pointer movement while we hide the cursor, unhide to free the mouse.
+            if sample.cursor_hidden && !pointer_moved && sample.remote_env.host_app_running && c_click > 0 {
+                let distinct_burst =
+                    self.frozen_click_last.is_none_or(|last| now.saturating_duration_since(last) >= CLICK_BURST_GAP);
+                if distinct_burst {
+                    let first = *self.frozen_click_first.get_or_insert(now);
+                    self.frozen_click_last = Some(now);
+                    self.frozen_click_bursts = self.frozen_click_bursts.saturating_add(1);
+                    if self.frozen_click_bursts >= 3 && now.saturating_duration_since(first) >= Duration::from_secs(1) {
+                        self.suspend(now + CLICK_PROBE_HOLD, false);
+                        self.reset_frozen();
+                    }
+                }
+            }
+        }
+
+        // Layer 2B: Repeated cursor visibility bounce backoff (e.g., Mission Control or
+        // remote desktop daemon fighting `CGDisplayHideCursor`).
+        if sample.cursor_hidden && sample.cursor_bounced_visible {
+            self.bounce_times[self.bounce_index] = Some(now);
+            self.bounce_index = (self.bounce_index + 1) % self.bounce_times.len();
+            let recent_bounces = self
+                .bounce_times
+                .iter()
+                .filter(|t| t.is_some_and(|t| now.saturating_duration_since(t) <= VISIBILITY_FIGHT_WINDOW))
+                .count();
+            if recent_bounces >= self.bounce_times.len() {
+                self.bounce_times = [None; 4];
+                self.suspend(now + VISIBILITY_FIGHT_HOLD, false);
+            }
+        }
+
+        self.last_counters = Some(sample.counters);
+        self.last_pointer = sample.pointer;
+
+        self.suspended_until.is_none_or(|until| now >= until)
+    }
+
+    fn poll(&mut self, now: Instant, cursor_hidden: bool, cursor_bounced_visible: bool) -> bool {
+        if self.env_checked.is_none_or(|checked| now.saturating_duration_since(checked) >= REMOTE_ENV_CHECK) {
+            self.env_checked = Some(now);
+            self.env = probe_remote_env();
+        }
+        let current_pointer = pointer();
+        let pointer_in_interior = current_pointer.is_some_and(pointer_in_display_interior);
+        self.observe(GuardSample {
+            now,
+            counters: event_counters(),
+            pointer: current_pointer,
+            pointer_in_interior,
+            cursor_hidden,
+            cursor_bounced_visible,
+            remote_env: self.env,
+        })
+    }
+}
+
 /// Takes the arrow off the screen, and only the arrow: a text or resize cursor
 /// says something the cat does not.
 #[derive(Default)]
 pub struct Arrow {
     hidden: bool,
     own: Option<(i64, i64, i64, i64, usize)>,
+    guard: CursorGuard,
 }
 
 impl Arrow {
@@ -773,8 +1194,10 @@ impl Arrow {
     /// Hides the arrow if it is `wanted`, and says whether the caller has to
     /// draw the point instead.
     pub fn replace(&mut self, wanted: bool) -> bool {
-        if wanted && self.is_current() {
-            self.hide();
+        let bounced_visible = self.hidden && visible();
+        let allow_hide = self.guard.poll(Instant::now(), self.hidden, bounced_visible);
+        if wanted && allow_hide && self.is_current() {
+            self.hide(bounced_visible);
         } else {
             self.show();
         }
@@ -795,7 +1218,7 @@ impl Arrow {
         })
     }
 
-    fn hide(&mut self) {
+    fn hide(&mut self, already_visible: bool) {
         if !may_hide() {
             return;
         }
@@ -803,7 +1226,7 @@ impl Arrow {
         if self.hidden {
             // The system brings it back as apps come to the front and the Dock
             // or Mission Control shows. Hides are counted, so undo ours first.
-            if !visible() {
+            if !already_visible {
                 return;
             }
             CGDisplayShowCursor(display);
@@ -816,6 +1239,7 @@ impl Arrow {
             CGDisplayShowCursor(CGMainDisplayID());
             self.hidden = false;
         }
+        self.guard.reset_frozen();
     }
 }
 
@@ -919,9 +1343,10 @@ fn popup_menu_layer_and_bounds_match_context_menus() {
 
 #[test]
 fn launch_agent_plist_escapes_xml_and_sets_interactive_run_at_load() {
-    let plist = render_launch_agent_plist("/Applications/Paw & <Cursor>.app/Contents/MacOS/cat-cursor");
+    let plist = render_launch_agent_plist("/Applications/Paw & <Cursor>.app/Contents/MacOS/PawCursor");
     assert!(plist.contains("<string>local.pawcursor</string>"));
-    assert!(plist.contains("<string>/Applications/Paw &amp; &lt;Cursor&gt;.app/Contents/MacOS/cat-cursor</string>"));
+    assert!(plist.contains("<key>AssociatedBundleIdentifiers</key>"));
+    assert!(plist.contains("<string>/Applications/Paw &amp; &lt;Cursor&gt;.app/Contents/MacOS/PawCursor</string>"));
     assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
     assert!(plist.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
 }
@@ -947,4 +1372,188 @@ fn fullscreen_rect_checks_distinguish_fullscreen_from_maximized_windows() {
     assert!(!is_fullscreen_candidate_layer(24));
     assert!(!is_fullscreen_candidate_layer(-1));
     assert!(!is_fullscreen_candidate_layer(LEVEL as i32));
+}
+
+#[test]
+fn remote_host_names_and_overlay_layers_classify_uu_remote_and_ignore_tray_icons() {
+    assert!(is_remote_host_name("com.netease.uuremote"));
+    assert!(is_remote_host_name("UU远程"));
+    assert!(is_remote_host_name("GameViewer"));
+    assert!(is_remote_host_name("com.youqu.todesk.mac"));
+    assert!(is_remote_host_name("com.oray.sunlogin.macclient"));
+    assert!(is_remote_host_name("com.carriez.rustdesk"));
+    assert!(is_remote_host_name("tv.parsec.www"));
+    assert!(is_remote_host_name("screensharingd"));
+    assert!(!is_remote_host_name("com.apple.Safari"));
+    assert!(!is_remote_host_name("Google Chrome"));
+
+    // Floating remote-control HUD / privacy curtain layers count as active overlays.
+    assert!(is_remote_overlay_layer(3));
+    assert!(is_remote_overlay_layer(8));
+    assert!(is_remote_overlay_layer(1000));
+    // Normal windows, Dock, Menubar, tray status icons (25), popup menus, and our own layer do not.
+    assert!(!is_remote_overlay_layer(0));
+    assert!(!is_remote_overlay_layer(20));
+    assert!(!is_remote_overlay_layer(24));
+    assert!(!is_remote_overlay_layer(25));
+    assert!(!is_remote_overlay_layer(kCGPopUpMenuWindowLevel));
+    assert!(!is_remote_overlay_layer(LEVEL as i32));
+}
+
+#[test]
+fn cursor_guard_allows_local_hid_input_even_with_one_event_read_skew() {
+    let mut guard = CursorGuard::default();
+    let t0 = Instant::now();
+    let mut counters = EventCounters { combined_moves: 100, hid_moves: 100, combined_clicks: 10, hid_clicks: 10 };
+    let sample = |dt_ms, counters, x, y| GuardSample {
+        now: t0 + Duration::from_millis(dt_ms),
+        counters,
+        pointer: Some(dvec2(x, y)),
+        pointer_in_interior: true,
+        cursor_hidden: true,
+        cursor_bounced_visible: false,
+        remote_env: RemoteEnv { host_app_running: true, session_overlay_active: false },
+    };
+
+    assert!(guard.observe(sample(0, counters, 400.0, 300.0)));
+    // Physical HID click + move arrives between reading combined and hid (`hid` leads by 1).
+    counters.combined_moves += 5;
+    counters.hid_moves += 6;
+    counters.hid_clicks += 1;
+    assert!(guard.observe(sample(120, counters, 420.0, 300.0)));
+    // Next tick: combined catches up by 1 on both move and click — must NOT false-trigger.
+    counters.combined_moves += 1;
+    counters.combined_clicks += 1;
+    assert!(guard.observe(sample(240, counters, 424.0, 300.0)));
+}
+
+#[test]
+fn cursor_guard_pauses_on_synthetic_remote_input_and_recovers_on_sustained_local_hid() {
+    let mut guard = CursorGuard::default();
+    let t0 = Instant::now();
+    let mut counters = EventCounters { combined_moves: 10, hid_moves: 10, combined_clicks: 1, hid_clicks: 1 };
+    let mk = |dt_ms, counters, x, hidden| GuardSample {
+        now: t0 + Duration::from_millis(dt_ms),
+        counters,
+        pointer: Some(dvec2(x, 300.0)),
+        pointer_in_interior: true,
+        cursor_hidden: hidden,
+        cursor_bounced_visible: false,
+        remote_env: RemoteEnv::default(),
+    };
+
+    assert!(guard.observe(mk(0, counters, 400.0, true)));
+    // Remote desktop injects synthetic mouse moves (`combined` advances, `hid` stays still).
+    counters.combined_moves += 4;
+    assert!(!guard.observe(mk(120, counters, 450.0, true)));
+    // Still paused shortly afterwards.
+    assert!(!guard.observe(mk(1000, counters, 450.0, false)));
+
+    // User returns to local Mac and moves physical mouse for > 2s across 4+ ticks.
+    for step in 1..=5 {
+        counters.combined_moves += 5;
+        counters.hid_moves += 5;
+        let allowed = guard.observe(mk(1500 + step * 600, counters, 450.0 + step as f64 * 12.0, false));
+        if step < 4 {
+            assert!(!allowed, "should wait for sustained local HID motion before resuming");
+        } else if step == 5 {
+            assert!(allowed, "should recover after sustained pure local HID motion");
+        }
+    }
+}
+
+#[test]
+fn cursor_guard_trips_freeze_breaker_on_locked_relative_moves_and_ignores_screen_edges() {
+    let mut guard = CursorGuard::default();
+    let t0 = Instant::now();
+    let mut counters = EventCounters::default();
+    let mk = |dt_ms, counters, in_interior, hidden| GuardSample {
+        now: t0 + Duration::from_millis(dt_ms),
+        counters,
+        pointer: Some(dvec2(500.0, 400.0)),
+        pointer_in_interior: in_interior,
+        cursor_hidden: hidden,
+        cursor_bounced_visible: false,
+        remote_env: RemoteEnv::default(),
+    };
+
+    assert!(guard.observe(mk(0, counters, false, true)));
+    // Pushing physical mouse into a display edge must never trip the breaker.
+    for step in 1..=5 {
+        counters.combined_moves += 6;
+        counters.hid_moves += 6;
+        assert!(guard.observe(mk(step * 120, counters, false, true)));
+    }
+
+    // Inside screen interior: moves keep arriving while pointer stays completely frozen.
+    counters.combined_moves += 3;
+    counters.hid_moves += 3;
+    assert!(guard.observe(mk(720, counters, true, true)));
+    counters.combined_moves += 3;
+    counters.hid_moves += 3;
+    assert!(!guard.observe(mk(840, counters, true, true)));
+
+    // After first hold expires, a repeat freeze escalates to the longer hold.
+    let after_first = 840 + FREEZE_BREAKER_HOLD.as_millis() as u64 + 100;
+    assert!(guard.observe(mk(after_first, counters, true, true)));
+    counters.combined_moves += 3;
+    counters.hid_moves += 3;
+    assert!(guard.observe(mk(after_first + 120, counters, true, true)));
+    counters.combined_moves += 3;
+    counters.hid_moves += 3;
+    assert!(!guard.observe(mk(after_first + 240, counters, true, true)));
+    assert!(!guard.observe(mk(
+        after_first + 240 + FREEZE_BREAKER_HOLD.as_millis() as u64 + 1000,
+        counters,
+        true,
+        false,
+    )));
+}
+
+#[test]
+fn cursor_guard_backs_off_on_visibility_fight_and_remote_frozen_clicks() {
+    let mut guard = CursorGuard::default();
+    let t0 = Instant::now();
+    let counters = EventCounters::default();
+    for step in 0..4 {
+        let allowed = guard.observe(GuardSample {
+            now: t0 + Duration::from_millis(step * 150),
+            counters,
+            pointer: Some(dvec2(500.0, 400.0)),
+            pointer_in_interior: true,
+            cursor_hidden: true,
+            cursor_bounced_visible: true,
+            remote_env: RemoteEnv::default(),
+        });
+        assert_eq!(allowed, step < 3);
+    }
+
+    // Remote-app-aware frozen-click probe: ignores a fast double-click, trips on 3 spaced clicks.
+    let mut click_guard = CursorGuard::default();
+    let mut c = EventCounters::default();
+    let click_sample = |dt_ms, c, host_app_running| GuardSample {
+        now: t0 + Duration::from_millis(dt_ms),
+        counters: c,
+        pointer: Some(dvec2(600.0, 350.0)),
+        pointer_in_interior: true,
+        cursor_hidden: true,
+        cursor_bounced_visible: false,
+        remote_env: RemoteEnv { host_app_running, session_overlay_active: false },
+    };
+    assert!(click_guard.observe(click_sample(0, c, true)));
+    c.combined_clicks += 1;
+    c.hid_clicks += 1;
+    assert!(click_guard.observe(click_sample(120, c, true)));
+    // Second click 150ms later is part of a double-click burst — does not count as a new burst.
+    c.combined_clicks += 1;
+    c.hid_clicks += 1;
+    assert!(click_guard.observe(click_sample(270, c, true)));
+    // Second distinct burst at 700ms.
+    c.combined_clicks += 1;
+    c.hid_clicks += 1;
+    assert!(click_guard.observe(click_sample(700, c, true)));
+    // Third distinct burst at 1300ms (> 1s span) with zero pointer motion -> unhides cursor.
+    c.combined_clicks += 1;
+    c.hid_clicks += 1;
+    assert!(!click_guard.observe(click_sample(1300, c, true)));
 }

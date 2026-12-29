@@ -95,11 +95,18 @@ const winPngs = winSizes.map((size) => {
 const icoOut = path.join(iconDir, 'app.ico');
 fs.writeFileSync(icoOut, buildIco(winPngs));
 
-// 3. Export Linux desktop icon PNG (256x256, full-bleed rounded square)
+// 3. Export Linux desktop icon PNG (256x256, transparent background)
 const linuxPngOut = path.join(iconDir, 'pawcursor-256.png');
 fs.copyFileSync(winBase, linuxPngOut);
 
+// 4. Refresh Web PNG favicons (64x64 favicon.png & 180x180 apple-touch-icon.png)
+const webPublic = path.join(root, 'web', 'public');
+const webFaviconPng = path.join(webPublic, 'favicon.png');
+const webAppleTouchPng = path.join(webPublic, 'apple-touch-icon.png');
+resizePng(winBase, 64, webFaviconPng);
+resizePng(macBase, 180, webAppleTouchPng);
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(
-  `Generated:\n  ${icnsOut} (${fs.statSync(icnsOut).size} bytes)\n  ${icoOut} (${fs.statSync(icoOut).size} bytes)\n  ${linuxPngOut} (${fs.statSync(linuxPngOut).size} bytes)`,
+  `Generated:\n  ${icnsOut} (${fs.statSync(icnsOut).size} bytes)\n  ${icoOut} (${fs.statSync(icoOut).size} bytes)\n  ${linuxPngOut} (${fs.statSync(linuxPngOut).size} bytes)\n  ${webFaviconPng} (${fs.statSync(webFaviconPng).size} bytes)\n  ${webAppleTouchPng} (${fs.statSync(webAppleTouchPng).size} bytes)`,
 );

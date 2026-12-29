@@ -6,7 +6,7 @@
 
 use bytemuck::Zeroable;
 use cat_cursor::{
-    cat::{Activity, Cat, CueEvents, Input},
+    cat::{Activity, Cat, CueEvents, Input, ScreenBounds},
     figure::{Figure, Scene, pack_scene},
     pet::{Cue, Effect, Gait, Pet, Trigger, validate_id},
     signals::{Shake, ShakeDetector},
@@ -676,6 +676,10 @@ unsafe extern "C" fn engine_tick(
         Input { pointer: vec2(ptr_x, ptr_y) / engine.unit, buttons, scroll, loading: engine.loading, volume, shake };
 
     engine.cat.yarn_enabled = engine.yarn_enabled;
+    engine.cat.set_screen_bounds(ScreenBounds::all_edges(
+        Vec2::ZERO,
+        vec2((view_w / engine.unit).max(96.0), (view_h / engine.unit).max(96.0)),
+    ));
     let max_x = (view_w / engine.unit - 16.0).max(80.0);
     let max_y = (view_h / engine.unit - 16.0).max(80.0);
     engine.cat.set_bounds(vec2(16.0, 16.0), vec2(max_x, max_y));

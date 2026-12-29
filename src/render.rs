@@ -2,7 +2,14 @@
 
 use crate::figure::{Figure, Scene, pack_scene};
 use glam::{Vec2, vec2};
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -45,6 +52,7 @@ pub struct Renderer {
     shader: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    uploads: Vec<MappedScene>,
 }
 
 /// A window's surface, with the values its shader reads.
@@ -59,10 +67,48 @@ struct SceneBuffer {
     group: wgpu::BindGroup,
 }
 
+/// Direct uniform writes on unified memory avoid a staging copy each frame
+/// and its measured Metal memory cost. A slot cannot be reused until
+/// wgpu finishes the previous draw and maps the entire buffer for writing.
+struct MappedScene {
+    scene: SceneBuffer,
+    ready: Arc<AtomicBool>,
+}
+
+impl MappedScene {
+    fn upload(&self, encoder: &mut wgpu::CommandEncoder, bytes: &[u8]) -> Option<&wgpu::BindGroup> {
+        if !self.ready.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let buffer = &self.scene.buffer;
+        buffer.get_mapped_range_mut(..).ok()?.copy_from_slice(bytes);
+        buffer.unmap();
+        let ready = Arc::clone(&self.ready);
+        encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Write, .., move |result| {
+            ready.store(result.is_ok(), Ordering::Release);
+        });
+        Some(&self.scene.group)
+    }
+}
+
 impl Renderer {
     /// `target` is a window the renderer will draw in, if there is one.
     pub fn new(target: Option<wgpu::SurfaceTarget<'static>>) -> Result<(Self, Option<wgpu::Surface<'static>>), Error> {
-        let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
+        Self::new_with_display(None, target)
+    }
+
+    /// Creates a renderer bound to an explicit platform display handle when available.
+    /// Passing the window's display handle lets Linux EGL/GLES backends bind to X11
+    /// instead of falling back to Mesa's non-presentable surfaceless platform.
+    pub fn new_with_display(
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+        target: Option<wgpu::SurfaceTarget<'static>>,
+    ) -> Result<(Self, Option<wgpu::Surface<'static>>), Error> {
+        let mut options = match display {
+            Some(display) => wgpu::InstanceDescriptor::new_with_display_handle(display),
+            None => wgpu::InstanceDescriptor::new_without_display_handle(),
+        }
+        .with_env();
         // Of the ways to present on Windows, only this one keeps transparency.
         options.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         let instance = wgpu::Instance::new(options);
@@ -70,10 +116,22 @@ impl Renderer {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: surface.as_ref(),
+            force_fallback_adapter: false,
             ..Default::default()
         }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: surface.as_ref(),
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
         .map_err(error)?;
+        let direct = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: if direct { wgpu::Features::MAPPABLE_PRIMARY_BUFFERS } else { wgpu::Features::empty() },
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
@@ -94,7 +152,15 @@ impl Renderer {
             }],
         });
         let pipelines = HashMap::new();
-        let renderer = Renderer { instance, adapter, device, queue, shader, layout, pipelines };
+        let mut renderer =
+            Renderer { instance, adapter, device, queue, shader, layout, pipelines, uploads: Vec::new() };
+        if direct {
+            // Shared across windows. Never wait for a slot or grow the pool.
+            for _ in 0..4 {
+                let scene = renderer.scene(true);
+                renderer.uploads.push(MappedScene { scene, ready: Arc::new(AtomicBool::new(true)) });
+            }
+        }
         Ok((renderer, surface))
     }
 
@@ -130,15 +196,16 @@ impl Renderer {
         config.desired_maximum_frame_latency = 2;
         surface.configure(&self.device, &config);
         self.prepare(format);
-        Ok(Canvas { surface, config, scene: self.scene() })
+        Ok(Canvas { surface, config, scene: self.scene(false) })
     }
 
-    fn scene(&self) -> SceneBuffer {
+    fn scene(&self, mapped: bool) -> SceneBuffer {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: size_of::<Scene>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::UNIFORM
+                | if mapped { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST },
+            mapped_at_creation: mapped,
         });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -193,9 +260,14 @@ impl Renderer {
         size: u32,
     ) -> wgpu::CommandEncoder {
         let scene = pack_scene(figure, origin, unit, size as f32, size as f32);
-        self.queue.write_buffer(&to.buffer, 0, bytemuck::bytes_of(&scene));
-
+        let bytes = bytemuck::bytes_of(&scene);
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        // Fall back to the canvas's original buffer on other devices, when
+        // all slots are in flight, or when a mapping fails.
+        let group = self.uploads.iter().find_map(|slot| slot.upload(&mut encoder, bytes)).unwrap_or_else(|| {
+            self.queue.write_buffer(&to.buffer, 0, bytes);
+            &to.group
+        });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -209,7 +281,7 @@ impl Renderer {
             ..Default::default()
         });
         pass.set_pipeline(&self.pipelines[&format]);
-        pass.set_bind_group(0, &to.group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.draw(0..6, 0..1);
         drop(pass);
         encoder
@@ -299,7 +371,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let view = texture.create_view(&Default::default());
-        let mut encoder = self.encode(&view, format, &self.scene(), figure, origin, unit, size);
+        let mut encoder = self.encode(&view, format, &self.scene(false), figure, origin, unit, size);
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -313,5 +385,34 @@ impl Renderer {
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(error)?;
         let mapped = buffer.slice(..).get_mapped_range().map_err(error)?;
         Ok(mapped.chunks(row as usize).flat_map(|r| &r[..size as usize * 4]).copied().collect())
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires an available Apple Silicon Metal device"]
+fn mapped_uniforms_reuse_slots_and_fall_back_when_busy() {
+    let (mut gpu, _) = Renderer::new(None).unwrap();
+    let slots = std::mem::take(&mut gpu.uploads);
+    assert!(!slots.is_empty());
+    let dot = Figure::dot();
+    let at = Vec2::splat(16.);
+    let expected = gpu.image(&dot, at, 2., 32).unwrap();
+    assert!(expected.iter().any(|&v| v != 0));
+    gpu.uploads = slots;
+    // Hold every slot until a future submit. An intervening draw must
+    // still complete using write_buffer, without waiting or reusing them.
+    let mut pending = gpu.device.create_command_encoder(&Default::default());
+    let scene = pack_scene(&dot, Vec2::ZERO, 1., 32., 32.);
+    for slot in &gpu.uploads {
+        assert!(slot.upload(&mut pending, bytemuck::bytes_of(&scene)).is_some());
+        assert!(slot.upload(&mut pending, bytemuck::bytes_of(&scene)).is_none());
+    }
+    assert_eq!(gpu.image(&dot, at, 2., 32).unwrap(), expected);
+    gpu.queue.submit([pending.finish()]);
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    for _ in 0..8 {
+        assert!(gpu.uploads.iter().all(|slot| slot.ready.load(Ordering::Acquire)));
+        assert_eq!(gpu.image(&dot, at, 2., 32).unwrap(), expected);
     }
 }

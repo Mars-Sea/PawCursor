@@ -120,6 +120,140 @@ pub fn paw_slap(morphology: Morphology, mask: u8, u: f32, target: Vec3) -> Pose 
     }
 }
 
+/// Tree/wall-climbing and upside-down ceiling-crawling pose.
+pub fn edge_climb(morphology: Morphology, phase: f32, moving: f32, breath: f32) -> Pose {
+    let mut p = stand(morphology);
+    let cyc = (phase * TAU).sin();
+    let alt = ((phase + 0.5) * TAU).sin();
+    let lift_a = (phase * TAU).cos().max(0.0) * moving;
+    let lift_b = ((phase + 0.5) * TAU).cos().max(0.0) * moving;
+
+    match morphology {
+        Morphology::Quadruped => {
+            // Hug torso snugly against the wall/ceiling and reach limbs wide along it.
+            p.pelvis.y = 19.5 + cyc * 1.4 * moving;
+            p.chest.y = 20.5 - cyc * 1.4 * moving;
+            p.head.y = 30.5 + breath.sin() * 0.8;
+            p.head.z = 33.5;
+            p.head_pitch = deg(-14.0);
+            p.head_roll = cyc * deg(7.0) * moving;
+            p.pelvis.x = cyc * 2.2 * moving;
+            p.chest.x = -cyc * 2.2 * moving;
+
+            let stride = 11.5 * moving;
+            // Front left & back right move together in an energetic climbing rhythm.
+            p.paws[0] = vec3(10.5, lift_a * 4.5, 19.0 + cyc * stride);
+            p.paws[1] = vec3(-10.5, lift_b * 4.5, 19.0 + alt * stride);
+            p.paws[2] = vec3(10.5, lift_b * 4.5, -18.5 + alt * stride);
+            p.paws[3] = vec3(-10.5, lift_a * 4.5, -18.5 + cyc * stride);
+            p.paw_curl = [0.35 + lift_a * 0.35, 0.35 + lift_b * 0.35, 0.35, 0.35];
+            p.tail_lift = deg(-10.0) + breath.sin() * deg(6.0);
+            p.tail_side = cyc * deg(18.0) * moving + (breath * 0.8).sin() * deg(10.0);
+        }
+        Morphology::Biped => {
+            p.pelvis.y = 18.0;
+            p.chest.y = 33.0;
+            p.head.y = 46.0;
+            p.head_pitch = deg(-10.0);
+            let stride = 9.0 * moving;
+            p.paws[0] = vec3(13.0, lift_a * 4.0 + 4.0, 16.0 + cyc * stride);
+            p.paws[1] = vec3(-13.0, lift_b * 4.0 + 4.0, 16.0 + alt * stride);
+            p.paws[2] = vec3(10.0, lift_b * 4.0, -10.0 + alt * stride);
+            p.paws[3] = vec3(-10.0, lift_a * 4.0, -10.0 + cyc * stride);
+            p.tail_side = cyc * deg(20.0) * moving;
+        }
+        Morphology::Avian => {
+            p = edge_hover(morphology, phase, moving, breath);
+        }
+        Morphology::Blob => {
+            p = edge_cling(morphology, phase, moving);
+        }
+    }
+    p.shadow_alpha = 0.0;
+    p
+}
+
+/// Two-handed / front-paw monkey-bar hanging & brachiating pose along the top bezel.
+pub fn edge_hang(morphology: Morphology, phase: f32, moving: f32, swing: f32) -> Pose {
+    let mut p = stand(morphology);
+    let cyc = (phase * TAU).sin();
+    let alt = ((phase + 0.5) * TAU).sin();
+    let reach_a = (phase * TAU).cos().max(0.0) * moving;
+    let reach_b = ((phase + 0.5) * TAU).cos().max(0.0) * moving;
+
+    match morphology {
+        Morphology::Quadruped | Morphology::Biped => {
+            // Upright suspended torso hanging from high overhead gripping paws.
+            p.pelvis = vec3(0.0, 11.0, -4.0);
+            p.chest = vec3(0.0, 29.0, 1.0);
+            p.head = vec3(0.0, 41.0, 8.0);
+            p.head_pitch = deg(6.0);
+            p.head_roll = -swing * 0.45;
+            p.root_roll = swing;
+            p.squash = 1.08;
+
+            // Hands grip high at the top edge (~54 units) and swing hand-over-hand when moving.
+            let hand_span = 11.0 * moving;
+            p.paws[0] = vec3(11.5 + cyc * hand_span, 53.5 - reach_a * 6.0, 4.0 + cyc * 6.0 * moving);
+            p.paws[1] = vec3(-11.5 + alt * hand_span, 53.5 - reach_b * 6.0, 4.0 + alt * 6.0 * moving);
+            // Hind legs dangle relaxed underneath with playful kick/pendulum motion.
+            let kick = cyc * 4.5 * moving + swing * 10.0;
+            p.paws[2] = vec3(8.0 + swing * 6.0, -3.5 + (cyc * 3.0 * moving).max(0.0), -6.0 + kick);
+            p.paws[3] = vec3(-8.0 + swing * 6.0, -3.5 + (alt * 3.0 * moving).max(0.0), -6.0 - kick);
+            p.paw_curl = [0.65, 0.65, 0.15, 0.15];
+            p.tail_lift = deg(-55.0);
+            p.tail_side = swing * 1.4 + cyc * deg(16.0) * moving;
+        }
+        Morphology::Avian => {
+            p = edge_hover(morphology, phase, moving, phase * TAU);
+        }
+        Morphology::Blob => {
+            p = edge_cling(morphology, phase, moving);
+        }
+    }
+    p.shadow_alpha = 0.0;
+    p
+}
+
+/// Squished adhesive cling & ooze-slide pose for slimes and soft-bodied creatures.
+pub fn edge_cling(morphology: Morphology, phase: f32, moving: f32) -> Pose {
+    let mut p = stand(morphology);
+    let pulse = (phase * TAU).sin() * moving;
+    p.squash = (0.80 + pulse * 0.08).clamp(0.72, 1.05);
+    p.wobble = vec2(pulse * 2.5, pulse * 5.0);
+    if morphology == Morphology::Quadruped {
+        p.pelvis.y = 17.5;
+        p.chest.y = 18.0;
+        p.head.y = 26.5;
+        for paw in &mut p.paws {
+            paw.y = 0.0;
+        }
+    }
+    p.shadow_alpha = 0.0;
+    p
+}
+
+/// Graceful upright edge-hovering pose for birds and floating/gliding creatures.
+pub fn edge_hover(morphology: Morphology, phase: f32, moving: f32, breath: f32) -> Pose {
+    let mut p = if morphology == Morphology::Avian {
+        avian_fly(phase, 0.9 + 0.35 * moving)
+    } else {
+        stand(morphology)
+    };
+    let bob = (breath * 1.6).sin() * 3.5;
+    if morphology != Morphology::Avian {
+        p.pelvis.y += 10.0 + bob;
+        p.chest.y += 10.0 + bob;
+        p.head.y += 10.0 + bob;
+        for paw in &mut p.paws {
+            paw.y += 8.0 + bob;
+        }
+        p.root_roll = (breath * 0.9).sin() * deg(6.0);
+    }
+    p.shadow_alpha = 0.25;
+    p
+}
+
 // =============================================================================
 // Biped (upright torso, 2 IK legs in paws[2..4], 2 arms/flippers in paws[0..2])
 // =============================================================================

@@ -7,15 +7,36 @@ ICON_ICNS="$ROOT/assets/icon/AppIcon.icns"
 WIN_TARGET="x86_64-pc-windows-gnu"
 WIN_IMAGE="cat-cursor-win-builder:latest"
 WIN_CACHE_VOL="cat-cursor-win-cache"
+LINUX_IMAGE="cat-cursor-linux-builder:latest"
+LINUX_CACHE_VOL="cat-cursor-linux-cache"
+LINUX_GLIBC="2.28"
 
 BUILD_MACOS=true
 BUILD_WINDOWS=true
+BUILD_LINUX_X86_64=false
+BUILD_LINUX_ARM64=false
 case "${1:-all}" in
   --macos) BUILD_WINDOWS=false ;;
   --windows) BUILD_MACOS=false ;;
+  --linux|--linux-x86_64)
+    BUILD_MACOS=false
+    BUILD_WINDOWS=false
+    BUILD_LINUX_X86_64=true
+    ;;
+  --linux-arm64)
+    BUILD_MACOS=false
+    BUILD_WINDOWS=false
+    BUILD_LINUX_ARM64=true
+    ;;
+  --linux-all)
+    BUILD_MACOS=false
+    BUILD_WINDOWS=false
+    BUILD_LINUX_X86_64=true
+    BUILD_LINUX_ARM64=true
+    ;;
   all|--all) ;;
   *)
-    echo "Usage: $0 [--macos | --windows | --all]" >&2
+    echo "Usage: $0 [--macos | --windows | --linux | --linux-x86_64 | --linux-arm64 | --linux-all | --all]" >&2
     exit 1
     ;;
 esac
@@ -34,8 +55,8 @@ build_macos_app_and_dmg() {
   stage="$(mktemp -d)"
   local app="$stage/PawCursor.app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-  cp -f "$bin_path" "$app/Contents/MacOS/cat-cursor"
-  chmod +x "$app/Contents/MacOS/cat-cursor"
+  cp -f "$bin_path" "$app/Contents/MacOS/PawCursor"
+  chmod +x "$app/Contents/MacOS/PawCursor"
   if [ -f "$ICON_ICNS" ]; then
     cp -f "$ICON_ICNS" "$app/Contents/Resources/AppIcon.icns"
   fi
@@ -55,7 +76,7 @@ build_macos_app_and_dmg() {
   <key>CFBundleShortVersionString</key>
   <string>${version}</string>
   <key>CFBundleExecutable</key>
-  <string>cat-cursor</string>
+  <string>PawCursor</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
@@ -121,6 +142,38 @@ if [ "$BUILD_WINDOWS" = true ]; then
     echo "  2. Running Docker / OrbStack daemon" >&2
     exit 1
   fi
+fi
+
+build_linux_arch() {
+  local arch_label="$1"
+  local rust_target="$2"
+  echo "==> Building Linux ($arch_label, glibc ${LINUX_GLIBC}) .deb..."
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    echo "ERROR: Linux cross-compilation requires a running Docker / OrbStack daemon." >&2
+    exit 1
+  fi
+  if ! docker image inspect "$LINUX_IMAGE" >/dev/null 2>&1; then
+    echo "    First-time build of $LINUX_IMAGE (cached for future runs)..."
+    docker build -f "$ROOT/scripts/Dockerfile.linux" -t "$LINUX_IMAGE" "$ROOT/scripts"
+  fi
+  docker run --rm \
+    -v "$ROOT:/work" \
+    -v "$LINUX_CACHE_VOL:/cache" \
+    -e CARGO_HOME=/cache/cargo \
+    -e CARGO_TARGET_DIR=/cache/target \
+    -e ZIG_GLOBAL_CACHE_DIR=/cache/zig \
+    -e MAX_GLIBC_VERSION="$LINUX_GLIBC" \
+    -e SKIP_APPIMAGE="${SKIP_APPIMAGE:-1}" \
+    "$LINUX_IMAGE" \
+    bash -c "cargo zigbuild --release --locked --target ${rust_target}.${LINUX_GLIBC} && ./scripts/package-linux.sh /cache/target/${rust_target}/release/cat-cursor ${arch_label} /work/dist"
+}
+
+if [ "$BUILD_LINUX_X86_64" = true ]; then
+  build_linux_arch "x86_64" "x86_64-unknown-linux-gnu"
+fi
+
+if [ "$BUILD_LINUX_ARM64" = true ]; then
+  build_linux_arch "arm64" "aarch64-unknown-linux-gnu"
 fi
 
 echo ""
