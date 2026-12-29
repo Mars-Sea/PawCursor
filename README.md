@@ -190,6 +190,28 @@ Windows 版是独立的 `.exe`。托盘勾选「开机自启动」后，PawCurso
 
 两个来源都没有写明许可证。自己用没有问题；公开或商用之前，建议先取得原作者同意，或者把外观换成自己的设计。如果你喜欢这个创意，欢迎前往 [www.catcursor.space](https://www.catcursor.space) 付费支持原作者。
 
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+### Scope of Signed Artifacts
+Only official Windows release executables built reproducibly from this repository via GitHub Actions ([`.github/workflows/release.yml`](./.github/workflows/release.yml)) are submitted for code signing.
+
+### Team Roles
+- **Authors / Committers & Reviewers**: [@Mars-Sea](https://github.com/Mars-Sea) — responsible for source code maintenance and reviewing all changes and pull requests.
+- **Approvers**: [@Mars-Sea](https://github.com/Mars-Sea) — responsible for verifying release builds and explicitly approving code signing requests in SignPath.
+
+### Privacy Policy
+This program will not transfer any personal information, cursor coordinates, input events, or telemetry to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+Network activity in the desktop application is strictly limited to:
+- A read-only HTTPS GET request to the GitHub Releases API (`https://api.github.com/repos/Mars-Sea/PawCursor/releases/latest`) to check for newer releases (automatically once after interactive launch, or when the user clicks "Check for Updates").
+- Downloading official release assets and `SHA256SUMS.txt` from `https://github.com/Mars-Sea/PawCursor/releases` only when explicitly triggered by the user via the update menu item.
+
+No user identifiers, analytics, crash dumps, or usage metrics are ever collected or transmitted.
+
+（中文说明：Windows 官方发行版计划采用 SignPath.io 与 SignPath Foundation 提供的免费开源代码签名服务；仅通过本仓库公开 GitHub Actions 工作流构建的官方产物会提交签名。桌面端完全在本地运行，不收集或上传任何个人数据、鼠标坐标、输入事件或遥测信息，仅在启动后静默或手动点击「检查更新」时请求 GitHub Releases API 获取最新版本号，并在用户主动点击更新时下载官方安装包与校验文件。）
+
 ## 许可证
 
 本仓库的原创源代码（桌面端、WASM 引擎与 Web 端）采用 **[GNU Affero General Public License v3.0 (AGPL-3.0-only)](./LICENSE)** 开源发布。
