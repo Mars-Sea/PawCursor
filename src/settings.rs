@@ -4,6 +4,8 @@ use std::{env, fs, io, path::PathBuf};
 
 pub const SMALLEST: u32 = 40;
 pub const LARGEST: u32 = 300;
+pub const SLOWEST: u32 = 40;
+pub const FASTEST: u32 = 200;
 
 /// The pet there is before anybody chose one.
 pub const PET: &str = "black";
@@ -12,6 +14,8 @@ pub const PET: &str = "black";
 pub struct Settings {
     /// In percent.
     pub size: u32,
+    /// Follow speed multiplier in percent (`40..=200`, `100` = standard).
+    pub speed: u32,
     /// The id of a pet that may be gone by now.
     pub pet: String,
     /// Whether the cat takes the arrow's place or runs after it.
@@ -31,6 +35,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             size: 100,
+            speed: 100,
             pet: PET.into(),
             replace: true,
             sound: false,
@@ -45,6 +50,10 @@ impl Default for Settings {
 
 pub fn size_from(text: &str) -> Option<u32> {
     text.parse().ok().filter(|size| (SMALLEST..=LARGEST).contains(size))
+}
+
+pub fn speed_from(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|speed| (SLOWEST..=FASTEST).contains(speed))
 }
 
 fn nest_pos_from(text: &str) -> Option<(u16, u16)> {
@@ -94,6 +103,7 @@ impl Settings {
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             match (key.trim(), value.trim()) {
                 ("size", value) => settings.size = size_from(value).unwrap_or(settings.size),
+                ("speed", value) => settings.speed = speed_from(value).unwrap_or(settings.speed),
                 ("cat", value) if !value.is_empty() => settings.pet = value.into(),
                 ("yarn", value) => settings.yarn = value.parse().unwrap_or(settings.yarn),
                 ("sound", value) => settings.sound = value.parse().unwrap_or(settings.sound),
@@ -114,8 +124,9 @@ impl Settings {
 
     fn text(&self) -> String {
         let mut out = format!(
-            "size={}\ncat={}\nreplace={}\nsound={}\nswipe_to_nest={}\nyarn={}\nhide_on_fullscreen={}\nstartup_animation={}\n",
+            "size={}\nspeed={}\ncat={}\nreplace={}\nsound={}\nswipe_to_nest={}\nyarn={}\nhide_on_fullscreen={}\nstartup_animation={}\n",
             self.size,
+            self.speed,
             self.pet,
             self.replace,
             self.sound,
@@ -139,6 +150,7 @@ mod tests {
     fn reads_what_it_wrote() {
         let settings = Settings {
             size: 160,
+            speed: 80,
             pet: "小 虎".into(),
             replace: false,
             sound: true,

@@ -500,10 +500,12 @@ impl Cat {
             SurfaceEdge::Ground => return,
         };
 
-        // Smooth speed-capped screen travel (no teleporting when latching or crossing corners).
+        // Match the user's configured follow speed so screen edges never feel
+        // sluggish compared to open-desktop tracking.
+        let s = self.follow_speed;
         let diff = target_screen - cur;
-        let max_speed = 680.0_f32.max((self.pace * 1.05).min(1100.0));
-        let step = (diff * (1.0 - (-12.5 * dt).exp())).clamp_length_max(max_speed * dt);
+        let max_speed = 1150.0_f32.max((self.pace * 1.15).min(2400.0)) * s;
+        let step = (diff * (1.0 - (-24.0 * s * dt).exp())).clamp_length_max(max_speed * dt);
         let next_screen = cur + step;
         self.at = to_ground(next_screen);
 

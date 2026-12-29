@@ -255,6 +255,7 @@ pub struct Cat {
     /// Ground velocity & inertia springs for organic starts, stops, and turns.
     vel: Vec2,
     vel_lag: Spring2,
+    follow_speed: f32,
     yaw_rate: f32,
     yaw_lag: f32,
     yaw_lag_vel: f32,
@@ -372,6 +373,7 @@ impl Cat {
             run_blend: 0.0,
             vel: Vec2::ZERO,
             vel_lag: Spring2::default(),
+            follow_speed: 1.0,
             yaw_rate: 0.0,
             yaw_lag: 0.0,
             yaw_lag_vel: 0.0,
@@ -511,6 +513,21 @@ impl Cat {
         self.reset_edge();
         self.way = self.heading;
         self.reset_micro_paws();
+    }
+
+    /// Sets the user-configurable cursor follow speed multiplier in percent (`40..=200`).
+    pub fn set_follow_speed(&mut self, percent: u32) {
+        self.follow_speed = (f32::from(percent.clamp(40, 200) as u16) / 100.0).clamp(0.4, 2.0);
+    }
+
+    /// Whether the pet is currently performing a stationary long action or chasing the yarn ball.
+    pub fn is_busy_away(&self) -> bool {
+        self.stays() || self.chasing_yarn()
+    }
+
+    /// Configured stand-off distance from the pointer in cat units.
+    pub fn follow_distance(&self) -> f32 {
+        self.manner.motion.follow_distance
     }
 
     /// Makes it carry itself as another pet does.

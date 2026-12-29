@@ -1,6 +1,6 @@
 [package]
 name = "cat-cursor"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 description = "PawCursor — a living pet companion that replaces the mouse arrow on macOS, Windows, and Linux"
 license = "AGPL-3.0-only"

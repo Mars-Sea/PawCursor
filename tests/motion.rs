@@ -590,3 +590,61 @@ fn a_fast_drag_respects_the_pets_own_follow_distance() {
         assert!((input.pointer.x - cat.screen().x - reach).abs() < 0.5);
     }
 }
+
+#[test]
+fn follow_speed_scales_center_and_edge_tracking_and_busy_away_tracks_stationary_acts() {
+    use cat_cursor::{
+        cat::{ScreenBounds, SurfaceEdge},
+        signals::Shake,
+    };
+    let dt = 1.0 / 60.0;
+
+    // 1. Center tracking: slower preset lags behind standard preset on a brisk sweep.
+    let mut slow = Cat::new(Vec2::new(200.0, 300.0));
+    slow.set_follow_speed(60);
+    let mut fast = Cat::new(Vec2::new(200.0, 300.0));
+    fast.set_follow_speed(160);
+    for step in 1..=10 {
+        let p = Vec2::new(200.0 + step as f32 * 45.0, 300.0);
+        slow.update(dt, Input::at(p));
+        fast.update(dt, Input::at(p));
+    }
+    assert!(
+        fast.screen().x > slow.screen().x + 25.0,
+        "160% speed ({}) should stay noticeably closer than 60% speed ({})",
+        fast.screen().x,
+        slow.screen().x
+    );
+
+    // 2. Edge tracking: climbing speed along a wall scales with follow_speed and keeps up briskly.
+    let bounds = ScreenBounds::all_edges(Vec2::ZERO, Vec2::new(1000.0, 700.0));
+    let mut edge_slow = Cat::new(Vec2::new(980.0, 500.0));
+    edge_slow.set_screen_bounds(bounds);
+    edge_slow.set_follow_speed(60);
+    let mut edge_fast = Cat::new(Vec2::new(980.0, 500.0));
+    edge_fast.set_screen_bounds(bounds);
+    edge_fast.set_follow_speed(160);
+    for _ in 0..20 {
+        edge_slow.update(dt, Input::at(Vec2::new(995.0, 500.0)));
+        edge_fast.update(dt, Input::at(Vec2::new(995.0, 500.0)));
+    }
+    assert_eq!(edge_slow.surface_edge(), SurfaceEdge::RightWall);
+    assert_eq!(edge_fast.surface_edge(), SurfaceEdge::RightWall);
+    for step in 1..=10 {
+        let p = Vec2::new(995.0, 500.0 - step as f32 * 30.0);
+        edge_slow.update(dt, Input::at(p));
+        edge_fast.update(dt, Input::at(p));
+    }
+    assert!(
+        edge_fast.screen().y < edge_slow.screen().y - 15.0,
+        "160% edge climb (y={}) should track closer than 60% (y={})",
+        edge_fast.screen().y,
+        edge_slow.screen().y
+    );
+
+    // 3. Stationary long actions report `is_busy_away()` while active so right-click menu shrink ignores them.
+    let mut cat = Cat::new(Vec2::new(300.0, 300.0));
+    assert!(!cat.is_busy_away());
+    cat.update(dt, Input { pointer: Vec2::new(300.0, 300.0), shake: Some(Shake::Hard), ..Default::default() });
+    assert!(cat.is_busy_away(), "hard shake fall animation must report is_busy_away()");
+}

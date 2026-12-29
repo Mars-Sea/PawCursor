@@ -29,8 +29,8 @@ use x11rb::{
     protocol::{
         Event, shape, xfixes, xinput,
         xproto::{
-            self, AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, ImageFormat,
-            ImageOrder, KeyButMask, StackMode,
+            self, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConfigureWindowAux, ConnectionExt as _,
+            CreateGCAux, ImageFormat, ImageOrder, KeyButMask, StackMode,
         },
     },
     resource_manager,
@@ -184,7 +184,13 @@ pub fn prepare(builder: &mut EventLoopBuilder<()>) {
 }
 
 pub fn attributes(attributes: WindowAttributes) -> WindowAttributes {
+    // Without an active X11 compositing manager (`_NET_WM_CM_S<n>`), a 32-bit
+    // ARGB window cannot be blitted onto the 24-bit root framebuffer by Xorg and
+    // shows stale desktop pixels instead. Fall back to a native 24-bit visual
+    // paired with `X11Presenter` + 1-bit `SHAPE::BOUNDING` cutout.
+    let composited = has_compositor();
     attributes
+        .with_transparent(composited)
         .with_override_redirect(true)
         .with_x11_window_type(vec![WindowType::Dnd, WindowType::Tooltip])
         .with_name("PawCursor", "pawcursor")
@@ -296,11 +302,19 @@ pub fn needs_x11_present(backend: wgpu::Backend) -> bool {
     backend == wgpu::Backend::Gl || !has_compositor()
 }
 
+/// Alpha threshold for 1-bit X11 `SHAPE::BOUNDING` cutouts on uncomposited desktops.
+/// Keeps the opaque pet and die-cut white sticker outline crisp while excluding soft
+/// translucent floor shadows (alpha ~14–25%) that would otherwise turn into solid dark blobs.
+const SHAPE_ALPHA_CUTOFF: u8 = 110;
+
 struct X11Presenter {
     win: xproto::Window,
     depth: u8,
+    bpp: u8,
     gc: xproto::Gcontext,
     last_size: u32,
+    backing_pixmaps: Option<[xproto::Pixmap; 2]>,
+    backing_index: usize,
     mask_pixmap: Option<xproto::Pixmap>,
     mask_gc: Option<xproto::Gcontext>,
     mask_size: u32,
@@ -313,14 +327,37 @@ impl X11Presenter {
         let state = x11()?;
         let win = x_window(window)?;
         let depth = state.conn.get_geometry(win).ok()?.reply().ok()?.depth;
+        let bpp = state
+            .conn
+            .setup()
+            .pixmap_formats
+            .iter()
+            .find(|fmt| fmt.depth == depth)
+            .map_or(32, |fmt| fmt.bits_per_pixel);
         let gc = state.conn.generate_id().ok()?;
         state.conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0)).ok()?;
+        if depth != 32 || !has_compositor() {
+            // Start clipped to empty so an uncomposited window never flashes a blank rectangle before frame 1.
+            let _ = shape::rectangles(
+                &state.conn,
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                win,
+                0,
+                0,
+                &[],
+            );
+        }
         let _ = state.conn.flush();
         Some(Self {
             win,
             depth,
+            bpp,
             gc,
             last_size: 0,
+            backing_pixmaps: None,
+            backing_index: 0,
             mask_pixmap: None,
             mask_gc: None,
             mask_size: 0,
@@ -335,13 +372,44 @@ impl X11Presenter {
         if size == 0 || bgra.len() < (size as usize) * (size as usize) * 4 {
             return;
         }
-        if self.last_size != size {
+        if self.last_size != size || self.backing_pixmaps.is_none() {
+            if let Some([a, b]) = self.backing_pixmaps.take() {
+                let _ = state.conn.free_pixmap(a);
+                let _ = state.conn.free_pixmap(b);
+            }
+            if let (Ok(a), Ok(b)) = (state.conn.generate_id(), state.conn.generate_id())
+                && state.conn.create_pixmap(self.depth, a, self.win, dim, dim).is_ok()
+                && state.conn.create_pixmap(self.depth, b, self.win, dim, dim).is_ok()
+            {
+                self.backing_pixmaps = Some([a, b]);
+                self.backing_index = 0;
+            }
             let _ = state.conn.configure_window(self.win, &ConfigureWindowAux::new().width(size).height(size));
             self.last_size = size;
         }
+        let Some(pixmaps) = self.backing_pixmaps else { return };
+        let pixmap = pixmaps[self.backing_index];
+        self.backing_index ^= 1;
         let composited_argb = self.depth == 32 && has_compositor();
+        let bytes_per_pixel = if !composited_argb && self.bpp == 24 { 3usize } else { 4usize };
         let pixels: &[u8] = if composited_argb {
             bgra
+        } else if bytes_per_pixel == 3 {
+            self.opaque_buf.clear();
+            self.opaque_buf.reserve((size as usize) * (size as usize) * 3);
+            for src in bgra.as_chunks::<4>().0 {
+                let a = u32::from(src[3]);
+                if a >= 255 {
+                    self.opaque_buf.extend_from_slice(&src[..3]);
+                } else if src[3] > SHAPE_ALPHA_CUTOFF {
+                    self.opaque_buf.push(((u32::from(src[0]) * 255) / a).min(255) as u8);
+                    self.opaque_buf.push(((u32::from(src[1]) * 255) / a).min(255) as u8);
+                    self.opaque_buf.push(((u32::from(src[2]) * 255) / a).min(255) as u8);
+                } else {
+                    self.opaque_buf.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+            &self.opaque_buf
         } else {
             // Uncomposited X11 ignores pixel alpha: unmultiply visible pixels so
             // sticker borders stay crisp without dark fringes, and clip transparency
@@ -351,7 +419,7 @@ impl X11Presenter {
                 let a = u32::from(src[3]);
                 if a >= 255 {
                     *dst = *src;
-                } else if a > 24 {
+                } else if src[3] > SHAPE_ALPHA_CUTOFF {
                     dst[0] = ((u32::from(src[0]) * 255) / a).min(255) as u8;
                     dst[1] = ((u32::from(src[1]) * 255) / a).min(255) as u8;
                     dst[2] = ((u32::from(src[2]) * 255) / a).min(255) as u8;
@@ -363,9 +431,10 @@ impl X11Presenter {
             &self.opaque_buf
         };
 
-        // Split PutImage into horizontal strips so even giant intro frames never
-        // exceed the X server's maximum request size.
-        let row_bytes = (size as usize) * 4;
+        // Upload into the offscreen backing pixmap first so pixels are never dropped
+        // if MapWindow from winit's separate X11 connection hasn't landed yet, and
+        // Xorg repaints cleanly on Expose events.
+        let row_bytes = (size as usize) * bytes_per_pixel;
         let max_req = state.conn.maximum_request_bytes().saturating_sub(256).max(row_bytes);
         let max_rows = (max_req / row_bytes).clamp(1, size as usize);
         let mut y = 0usize;
@@ -375,7 +444,7 @@ impl X11Presenter {
             let end = start + rows * row_bytes;
             let _ = state.conn.put_image(
                 ImageFormat::Z_PIXMAP,
-                self.win,
+                pixmap,
                 self.gc,
                 dim,
                 rows as u16,
@@ -388,9 +457,13 @@ impl X11Presenter {
             y += rows;
         }
 
+        let _ = state
+            .conn
+            .change_window_attributes(self.win, &ChangeWindowAttributesAux::new().background_pixmap(pixmap));
         if !composited_argb {
             self.apply_bounding_shape(state, size, bgra);
         }
+        let _ = state.conn.clear_area(false, self.win, 0, 0, dim, dim);
         let _ = state.conn.flush();
     }
 
@@ -432,7 +505,7 @@ impl X11Presenter {
             let start = y * stride;
             let end = start + rows * stride;
             let _ = state.conn.put_image(
-                ImageFormat::XY_PIXMAP,
+                ImageFormat::XY_BITMAP,
                 pixmap,
                 gc,
                 dim,
@@ -452,6 +525,10 @@ impl X11Presenter {
 impl Drop for X11Presenter {
     fn drop(&mut self) {
         if let Some(state) = x11() {
+            if let Some([a, b]) = self.backing_pixmaps.take() {
+                let _ = state.conn.free_pixmap(a);
+                let _ = state.conn.free_pixmap(b);
+            }
             if let Some(pixmap) = self.mask_pixmap.take() {
                 let _ = state.conn.free_pixmap(pixmap);
             }
@@ -474,7 +551,7 @@ fn pack_shape_mask(size: u32, bgra: &[u8], lsb_first: bool, pad_bytes: usize, ou
         let row_src = &bgra[y * dim * 4..(y + 1) * dim * 4];
         let row_dst = &mut out[y * stride..(y + 1) * stride];
         for (x, px) in row_src.as_chunks::<4>().0.iter().enumerate() {
-            if px[3] > 24 {
+            if px[3] > SHAPE_ALPHA_CUTOFF {
                 let bit = if lsb_first { 1u8 << (x & 7) } else { 0x80u8 >> (x & 7) };
                 row_dst[x >> 3] |= bit;
             }
@@ -996,7 +1073,7 @@ mod tests {
         bgra[3] = 255;
         bgra[2 * 4 + 3] = 200;
         bgra[(4 + 3) * 4 + 3] = 128;
-        bgra[(2 * 4) * 4 + 3] = 20; // below threshold -> clipped
+        bgra[(2 * 4) * 4 + 3] = 60; // soft drop shadow -> clipped on uncomposited X11
 
         let mut buf = Vec::new();
         let stride = pack_shape_mask(4, &bgra, true, 4, &mut buf);

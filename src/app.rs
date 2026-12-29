@@ -4,7 +4,7 @@ use crate::{
     intro::{Intro, IntroCue},
     pets,
     platform::{self, Signals},
-    settings::{self, LARGEST, SMALLEST, Settings, size_from},
+    settings::{self, FASTEST, LARGEST, SLOWEST, SMALLEST, Settings, size_from, speed_from},
     skill,
     tray::{Command, Tray},
     update::{self, UpdateEvent, Updater},
@@ -66,6 +66,7 @@ const ON_TOP_CHECK: Duration = Duration::from_millis(250);
 pub struct Options {
     pub follow: bool,
     pub size: Option<u32>,
+    pub speed: Option<u32>,
     pub pet: Option<String>,
     /// Follow a made-up pointer, leaving the real one alone, and report how
     /// evenly the frames came.
@@ -87,6 +88,11 @@ impl Options {
                     let wanted = || format!("--size takes percents from {SMALLEST} to {LARGEST}");
                     options.size = Some(size.ok_or_else(wanted)?);
                 }
+                "--speed" => {
+                    let speed = args.next().and_then(|s| speed_from(s.trim_end_matches('%')));
+                    let wanted = || format!("--speed takes percents from {SLOWEST} to {FASTEST}");
+                    options.speed = Some(speed.ok_or_else(wanted)?);
+                }
                 "--cat" => {
                     options.pet = Some(args.next().ok_or("--cat takes the name of a pet; --pets lists them")?);
                 }
@@ -105,6 +111,7 @@ impl Options {
     fn over(&self, saved: &Settings) -> Settings {
         Settings {
             size: self.size.unwrap_or(saved.size),
+            speed: self.speed.unwrap_or(saved.speed),
             pet: self.pet.as_ref().unwrap_or(&saved.pet).clone(),
             replace: saved.replace && !self.follow && !self.demo,
             yarn: saved.yarn,
@@ -556,6 +563,7 @@ impl App {
             .map_or(60.0, |r| f64::from(r) / 1000.0);
         let mut cat = Cat::new((pointer / unit).as_vec2());
         cat.set_manner(self.pet.manner.clone());
+        cat.set_follow_speed(self.settings.speed);
         let play_intro = self.settings.startup_animation && !self.options.demo && self.options.seconds.is_none();
         #[cfg(feature = "perf")]
         let play_intro = play_intro || crate::perf::intro();
@@ -710,6 +718,12 @@ impl App {
                 }
                 Command::Nest(rest) => nest_command = Some(rest),
                 Command::Size(size) => self.set(|s| s.size = size),
+                Command::Speed(speed) => {
+                    self.set(|s| s.speed = speed);
+                    if let Some(scene) = &mut self.scene {
+                        scene.cat.set_follow_speed(speed);
+                    }
+                }
                 Command::Pet(pet) => {
                     self.set(|s| s.pet = pet.clone());
                     self.wear(&pet);
@@ -1144,7 +1158,13 @@ impl App {
 
         let buttons_changed = signals.buttons != scene.last_buttons;
         scene.last_buttons = signals.buttons;
-        if self.options.demo || scene.cat.is_resting_in_nest() {
+        let at_full = scene.cat.screen().as_dvec2() * scene.unit;
+        let menu_radius = (f64::from(scene.cat.follow_distance()) * 2.2 + 24.0) * scene.unit;
+        let can_shrink_for_menu = !self.options.demo
+            && !scene.cat.is_resting_in_nest()
+            && !scene.cat.is_busy_away()
+            && at_full.distance(scene.pointer) <= menu_radius;
+        if !can_shrink_for_menu {
             scene.over_menu = false;
         } else if buttons_changed || pointer_moved || now - scene.menu_checked >= MENU_CHECK {
             scene.menu_checked = now;
@@ -1168,11 +1188,10 @@ impl App {
         };
         let since = (now - scene.drawn).as_secs_f64();
         let fast_follow = pointer_moved && !scene.cat.is_resting_in_nest() && scene.cat.speed > 360.0;
-        let at_full = scene.cat.screen().as_dvec2() * scene.unit;
-        let at = if scene.cat.is_resting_in_nest() {
+        let at = if scene.cat.is_resting_in_nest() || scene.cat.is_busy_away() {
             at_full
         } else {
-            scaled_cat_position(scene.pointer, at_full, scene.menu_scale)
+            scaled_cat_position(scene.pointer, at_full, scene.menu_scale, menu_radius)
         };
         let draw_unit = scene.unit * scene.menu_scale;
         let redraw = since >= every || !scene.cat_stage.shown;
@@ -1257,8 +1276,12 @@ fn step_menu_scale(current: f64, over_menu: bool, dt: f32) -> (f64, bool) {
 }
 
 /// Scales the cat's stand-off offset around the pointer so paw slaps still land
-/// on the pointer dot when the cat shrinks over a popup menu.
-fn scaled_cat_position(pointer: DVec2, cat_at: DVec2, scale: f64) -> DVec2 {
+/// on the pointer dot when the cat shrinks over a popup menu. Never pulls a
+/// distant pet (e.g. playing a long animation away from the cursor) toward the pointer.
+fn scaled_cat_position(pointer: DVec2, cat_at: DVec2, scale: f64, max_radius: f64) -> DVec2 {
+    if cat_at.distance(pointer) > max_radius {
+        return cat_at;
+    }
     pointer + (cat_at - pointer) * scale
 }
 
@@ -1495,11 +1518,17 @@ mod tests {
         // Paw reach in cat units lands exactly on the pointer dot after scaling.
         let pointer = dvec2(500.0, 300.0);
         let unit = 0.9;
+        let max_radius = (36.0 * 2.2 + 24.0) * unit;
         let cat_at = dvec2(500.0 - 36.0 * unit, 300.0);
-        let shrunk_at = scaled_cat_position(pointer, cat_at, scale);
+        let shrunk_at = scaled_cat_position(pointer, cat_at, scale, max_radius);
         let paw_offset_units = (pointer - cat_at) / unit;
         let paw_tip = shrunk_at + paw_offset_units * (unit * scale);
         assert!((paw_tip - pointer).length() < 1e-6);
+
+        // A distant pet (e.g. playing a long animation while the user right-clicks elsewhere)
+        // must never be yanked toward the pointer.
+        let distant_cat = dvec2(100.0, 300.0);
+        assert_eq!(scaled_cat_position(pointer, distant_cat, scale, max_radius), distant_cat);
 
         for _ in 0..40 {
             (scale, animating) = step_menu_scale(scale, false, 1.0 / 60.0);

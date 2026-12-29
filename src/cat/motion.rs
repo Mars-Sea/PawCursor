@@ -111,12 +111,13 @@ impl Cat {
         if !resting && !self.stays() {
             // Pull only when the target has cleared the nose. Inside reach,
             // give the cat time to pivot and step aside instead of backing up.
+            let s = self.follow_speed;
             let dist = gap.length();
             let pull = (dist - reach).max(0.0);
             if chasing {
                 // Run briskly after the rolling toy ball (capped so you enjoy watching the sprint!).
-                let desired = gap.normalize_or_zero() * pull * (1.0 - (-11.0 * dt).exp());
-                let step = desired.clamp_length_max(980.0 * dt);
+                let desired = gap.normalize_or_zero() * pull * (1.0 - (-11.0 * s.max(0.7) * dt).exp());
+                let step = desired.clamp_length_max(980.0 * s.max(0.7) * dt);
                 self.at += step;
             } else if self.catch_up {
                 // Gallop briskly back to the pointer after a stationary animation, yarn chase,
@@ -128,9 +129,9 @@ impl Cat {
                     let screen_dist = to_screen(gap, 0.0).length().max(1e-4);
                     let screen_pull = screen_dist * (pull / dist.max(1e-4));
                     let facing_err = wrap(self.way - self.heading).abs();
-                    let launch = mix(0.18, 1.0, 1.0 - smooth(0.45, 1.45, facing_err));
-                    let max_speed = 1050.0_f32.max((self.pace * 1.15).min(1500.0));
-                    let desired_screen_speed = (screen_pull * 6.0).min(max_speed) * launch;
+                    let launch = mix(0.25, 1.0, 1.0 - smooth(0.45, 1.45, facing_err));
+                    let max_speed = 1200.0_f32.max((self.pace * 1.15).min(1800.0)) * s;
+                    let desired_screen_speed = (screen_pull * (10.5 * s)).min(max_speed) * launch;
                     let step_screen = (desired_screen_speed * dt).min(screen_pull);
                     let step_ground = step_screen * (dist / screen_dist);
                     self.at += gap.normalize_or_zero() * step_ground;
@@ -139,15 +140,24 @@ impl Cat {
                     }
                 }
             } else if self.dash > 0.0 {
-                let speed = self.dash * dist / to_screen(gap, 0.0).length().max(1.0);
-                let step = (speed * dt).min(pull * (1.0 - (-44.0 * dt).exp()));
+                let speed = (self.dash * s) * dist / to_screen(gap, 0.0).length().max(1.0);
+                let step = (speed * dt).min(pull * (1.0 - (-44.0 * s * dt).exp()));
                 self.at += gap.normalize_or_zero() * step;
                 if pull - step < 4.0 {
                     self.dash = 0.0;
                 }
             } else {
-                let rate = if self.dragging { 44.0 } else { 32.0 };
-                self.at += gap.normalize_or_zero() * pull * (1.0 - (-rate * dt).exp());
+                let rate = (if self.dragging { 44.0 } else { 32.0 }) * s;
+                let mut pull_step = gap.normalize_or_zero() * pull * (1.0 - (-rate * dt).exp());
+                if s < 0.99 && !self.dragging {
+                    // Let slower speed presets visibly jog after fast cursor sweeps instead of snapping.
+                    let screen_cap = (420.0 + 1100.0 * s) * dt;
+                    let screen_len = to_screen(pull_step, 0.0).length();
+                    if screen_len > screen_cap {
+                        pull_step *= screen_cap / screen_len;
+                    }
+                }
+                self.at += pull_step;
                 let orbit = stopped || calling || (self.pace < 130.0 && self.yaw_rate.abs() > 0.8 && self.still < 0.05);
                 let angle = if orbit { self.heading } else { self.way };
                 let mut residual = target - self.at - dir(angle) * reach;
@@ -155,24 +165,25 @@ impl Cat {
                 if !orbit && self.way.sin().abs() < 0.25 && self.turn_side != 0.0 {
                     residual.y -= self.heading.sin().max(0.0) * 13.0;
                 }
-                let limit = if stopped || calling { 225.0 } else { mix(165.0, 28.0, smooth(80.0, 360.0, self.pace)) };
-                let shift = residual * (1.0 - (-14.0 * dt).exp());
+                let limit = if stopped || calling { 225.0 } else { mix(165.0, 28.0, smooth(80.0, 360.0, self.pace)) }
+                    * s.max(0.65);
+                let shift = residual * (1.0 - (-14.0 * s.max(0.65) * dt).exp());
                 self.at += shift.clamp_length_max(limit * dt);
             }
         }
         if !resting && !self.stays() && self.dash == 0.0 && !self.catch_up && !chasing {
             // Keep normal walking and the pet's chosen stand-off intact.
-            // Compress only the extra screen-space lag, smoothly approaching
-            // twice the slack.
+            // Compress extra screen-space lag according to the user's speed preset.
+            let s = self.follow_speed;
             let offset = self.pointer - self.at;
             let distance = offset.length();
             if distance > reach {
-                const SLACK: f32 = 8.0;
+                let slack = if s >= 1.0 { 8.0 / s } else { 8.0 + (1.0 - s) * 110.0 };
                 let screen = to_screen(offset, 0.0).length();
                 let lag = screen * (1.0 - reach / distance);
-                if lag > SLACK {
-                    let excess = lag - SLACK;
-                    let allowed = SLACK + SLACK * (excess / lag);
+                if lag > slack {
+                    let excess = lag - slack;
+                    let allowed = slack + slack * (excess / lag);
                     self.at += offset * ((lag - allowed) / screen);
                 }
             }

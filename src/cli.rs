@@ -9,6 +9,7 @@ pub const USAGE: &str = "\
 A pet that takes the place of the mouse arrow.
 
   --size N                       its size in percent, from 40 to 300
+  --speed N                      follow speed in percent, from 40 to 200
   --cat PET                      the pet to show: black, orange or an installed one
   --follow                       keep the arrow, and follow it
   --demo                         follow a made-up pointer, and report on the frames

@@ -16,6 +16,13 @@ use tray_icon::{
 };
 
 const SIZES: [u32; 6] = [60, 80, 100, 130, 160, 200];
+const SPEEDS: [(u32, &str); 5] = [
+    (60, "悠闲（60%）"),
+    (80, "柔和（80%）"),
+    (100, "标准（100%）"),
+    (130, "灵敏（130%）"),
+    (160, "极速（160%）"),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -30,6 +37,7 @@ pub enum Command {
     Autostart(bool),
     Update,
     Size(u32),
+    Speed(u32),
     Pet(String),
     /// Shows where pets go.
     PetsFolder,
@@ -86,6 +94,7 @@ pub struct Tray {
     autostart: CheckMenuItem,
     update: MenuItem,
     sizes: Choice<u32>,
+    speeds: Choice<u32>,
     pets: Choice<String>,
     pets_menu: Submenu,
     pets_folder: MenuItem,
@@ -114,6 +123,7 @@ impl Tray {
         let autostart = CheckMenuItem::new("开机自启动", true, platform::autostart_enabled(), None);
         let update = MenuItem::new(update::Updater::initial_label(), true, None);
         let sizes = Choice::new(SIZES.map(|size| (size, format!("{size}%"))), settings.size);
+        let speeds = Choice::new(SPEEDS.map(|(speed, label)| (speed, label.into())), settings.speed);
         let pets = pet_items(pets, &settings.pet);
         let pets_menu = pets.menu("宠物")?;
         let pets_folder = MenuItem::new("打开宠物文件夹", true, None);
@@ -132,6 +142,7 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &pets_menu,
             &sizes.menu("大小")?,
+            &speeds.menu("跟随速度")?,
             &PredefinedMenuItem::separator(),
             &autostart,
             &startup_animation,
@@ -164,6 +175,7 @@ impl Tray {
             autostart,
             update,
             sizes,
+            speeds,
             pets,
             pets_menu,
             pets_folder,
@@ -219,6 +231,8 @@ impl Tray {
                 return Some(Command::Quit);
             } else if let Some(size) = self.sizes.pick(&event) {
                 return Some(Command::Size(size));
+            } else if let Some(speed) = self.speeds.pick(&event) {
+                return Some(Command::Speed(speed));
             } else if let Some(pet) = self.pets.pick(&event) {
                 return Some(Command::Pet(pet));
             } else if event.id == self.pets_folder.id() {
