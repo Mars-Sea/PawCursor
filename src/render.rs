@@ -604,9 +604,25 @@ impl Renderer {
             extent,
         );
         self.queue.submit([encoder.finish()]);
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(error)?;
-        let mapped = buffer.slice(..).get_mapped_range().map_err(error)?;
+        let (mapped_tx, mapped_rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = mapped_tx.send(result);
+        });
+        // Keep polling until the map callback has run: a completed submission
+        // does not guarantee the callback has been delivered on every backend.
+        let mapped = loop {
+            self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(error)?;
+            match mapped_rx.try_recv() {
+                Ok(Ok(())) => break buffer.slice(..).get_mapped_range().map_err(error)?,
+                Ok(Err(e)) => return Err(error(e)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(error("the buffer map callback went away"));
+                }
+            }
+        };
         let mut pixels: Vec<u8> = mapped.chunks(row as usize).flat_map(|r| &r[..size as usize * 4]).copied().collect();
         if format == wgpu::TextureFormat::Bgra8Unorm {
             for pixel in pixels.as_chunks_mut::<4>().0 {
