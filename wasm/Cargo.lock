@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "cat-cursor"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytemuck",
  "glam",

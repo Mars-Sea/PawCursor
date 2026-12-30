@@ -650,7 +650,7 @@ impl App {
         let Some(change) = self.pets.look(now) else { return };
         if let Some(scene) = &mut self.scene {
             // The old menu does until the next start.
-            let _ = scene.tray.set_pets(change.entries, &self.settings.pet);
+            let _ = scene.tray.set_pets(change.entries, &self.settings.pet, &self.pet.name);
         }
         if change.changed.contains(&self.settings.pet) {
             self.wear(&self.settings.pet.clone());

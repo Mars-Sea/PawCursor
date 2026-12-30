@@ -95,8 +95,11 @@ pub struct Tray {
     update: MenuItem,
     sizes: Choice<u32>,
     speeds: Choice<u32>,
+    sizes_menu: Submenu,
+    speeds_menu: Submenu,
     pets: Choice<String>,
     pets_menu: Submenu,
+    system_menu: Submenu,
     pets_folder: MenuItem,
     copy_skill: MenuItem,
     export_skill: MenuItem,
@@ -124,29 +127,40 @@ impl Tray {
         let update = MenuItem::new(update::Updater::initial_label(), true, None);
         let sizes = Choice::new(SIZES.map(|size| (size, format!("{size}%"))), settings.size);
         let speeds = Choice::new(SPEEDS.map(|(speed, label)| (speed, label.into())), settings.speed);
+        let sizes_menu = sizes.menu(&format!("大小：{}%", settings.size))?;
+        let speed_name =
+            SPEEDS.iter().find(|(speed, _)| *speed == settings.speed).map_or("标准", |(_, label)| speed_short(label));
+        let speeds_menu = speeds.menu(&format!("跟随速度：{speed_name}"))?;
         let pets = pet_items(pets, &settings.pet);
-        let pets_menu = pets.menu("宠物")?;
+        let pets_menu = pets.menu(&pet_title(&pet.name))?;
         let pets_folder = MenuItem::new("打开宠物文件夹", true, None);
         let copy_skill = MenuItem::new("复制 AI 提示词", true, None);
         let export_skill = MenuItem::new("导出 AI 技能", true, None);
-        pets_menu.append_items(&[&PredefinedMenuItem::separator(), &pets_folder, &copy_skill, &export_skill])?;
+        pets_menu.append_items(&[&PredefinedMenuItem::separator(), &pets_folder])?;
+        let interaction_menu = Submenu::new("互动", true);
+        interaction_menu.append_items(&[&yarn, &sound, &swipe, &replace])?;
+        let system_menu = Submenu::new("系统", true);
+        system_menu.append_items(&[
+            &hide_on_fullscreen,
+            &autostart,
+            &startup_animation,
+            &PredefinedMenuItem::separator(),
+            &copy_skill,
+            &export_skill,
+            &PredefinedMenuItem::separator(),
+            &update,
+        ])?;
         let quit = MenuItem::new("退出", true, None);
         let menu = Menu::with_items(&[
             &show,
-            &replace,
             &nest,
-            &swipe,
-            &yarn,
-            &sound,
-            &hide_on_fullscreen,
             &PredefinedMenuItem::separator(),
             &pets_menu,
-            &sizes.menu("大小")?,
-            &speeds.menu("跟随速度")?,
+            &sizes_menu,
+            &speeds_menu,
             &PredefinedMenuItem::separator(),
-            &autostart,
-            &startup_animation,
-            &update,
+            &interaction_menu,
+            &system_menu,
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
@@ -176,8 +190,11 @@ impl Tray {
             update,
             sizes,
             speeds,
+            sizes_menu,
+            speeds_menu,
             pets,
             pets_menu,
+            system_menu,
             pets_folder,
             copy_skill,
             export_skill,
@@ -196,6 +213,8 @@ impl Tray {
     pub fn set_update_status(&self, text: &str, enabled: bool, tooltip: &str) {
         self.update.set_text(text);
         self.update.set_enabled(enabled);
+        let has_update = text.starts_with("更新到") || text.starts_with("正在下载更新");
+        self.system_menu.set_text(if has_update { "系统（有更新）" } else { "系统" });
         let _ = self.icon.set_tooltip(Some(tooltip));
     }
 
@@ -230,8 +249,12 @@ impl Tray {
             } else if event.id == self.quit.id() {
                 return Some(Command::Quit);
             } else if let Some(size) = self.sizes.pick(&event) {
+                self.sizes_menu.set_text(format!("大小：{size}%"));
                 return Some(Command::Size(size));
             } else if let Some(speed) = self.speeds.pick(&event) {
+                let label =
+                    SPEEDS.iter().find(|(value, _)| *value == speed).map_or("标准", |(_, label)| speed_short(label));
+                self.speeds_menu.set_text(format!("跟随速度：{label}"));
                 return Some(Command::Speed(speed));
             } else if let Some(pet) = self.pets.pick(&event) {
                 return Some(Command::Pet(pet));
@@ -248,11 +271,12 @@ impl Tray {
 
     /// Shows `pet`, which the renderer has the images of.
     pub fn set_pet(&self, renderer: &mut Renderer, pet: &Pet) -> Result<(), Box<dyn Error>> {
+        self.pets_menu.set_text(pet_title(&pet.name));
         Ok(self.icon.set_icon(Some(portrait(renderer, pet)?))?)
     }
 
     /// Offers other pets than before.
-    pub fn set_pets(&mut self, pets: Vec<Entry>, current: &str) -> Result<(), Box<dyn Error>> {
+    pub fn set_pets(&mut self, pets: Vec<Entry>, current: &str, current_name: &str) -> Result<(), Box<dyn Error>> {
         for (_, item) in self.pets.items.drain(..) {
             self.pets_menu.remove(&item)?;
         }
@@ -260,8 +284,17 @@ impl Tray {
         for (i, (_, item)) in self.pets.items.iter().enumerate() {
             self.pets_menu.insert(item, i)?;
         }
+        self.pets_menu.set_text(pet_title(current_name));
         Ok(())
     }
+}
+
+fn speed_short(label: &str) -> &str {
+    label.split('（').next().unwrap_or(label)
+}
+
+fn pet_title(name: &str) -> String {
+    format!("宠物：{}", name.replace('&', "&&"))
 }
 
 fn pet_items(pets: Vec<Entry>, current: &str) -> Choice<String> {

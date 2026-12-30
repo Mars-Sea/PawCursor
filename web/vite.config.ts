@@ -24,7 +24,7 @@ function readAppVersion(): string {
   } catch {
     // Ignore and use static fallback.
   }
-  return '0.3.5';
+  return '0.3.6';
 }
 
 export default defineConfig({
