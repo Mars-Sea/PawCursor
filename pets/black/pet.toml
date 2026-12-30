@@ -15,3 +15,119 @@ outer = "#3B4566"
 inner = "#8597B5"
 accent = "#EAB73C"
 badge = "star"
+
+# A shadow on the wall: low to it, with the tail up like a question mark.
+[poses.wall]
+hips_y = -2.5
+chest_y = -3
+head_yaw = 34
+head_roll = 16
+tail_lift = 30
+tail_curl_up = 95
+
+# Along the top the tail hangs down like a bell rope.
+[poses.ceiling]
+head_yaw = 34
+tail_lift = 62
+tail_curl_up = -40
+
+# Stalks up the wall, rolling its shoulders.
+[[actions]]
+on = "wall_move"
+
+[actions.tracks]
+chest_roll = [[0, 11], [0.5, -11], [1, 11]]
+hips_roll = [[0, -8], [0.5, 8], [1, -8]]
+head_z = [[0, 3], [0.25, -1], [0.5, 3], [0.75, -1], [1, 3]]
+tail_side = [[0, -16], [0.5, 16], [1, -16]]
+ear_back = [[0, 18], [1, 18]]
+
+[[actions]]
+on = "ceiling_move"
+
+[actions.tracks]
+hips_y = [[0, 0], [0.25, 4], [0.5, 0], [0.75, 4], [1, 0]]
+tail_side = [[0, -26], [0.5, 26], [1, -26]]
+head_roll = [[0, 6], [0.5, -6], [1, 6]]
+
+# Looks back over its shoulder at whoever is watching, a paw off the wall.
+[[actions]]
+on = "wall_idle"
+id = "over_the_shoulder"
+seconds = 2.6
+every = [1.2, 3]
+
+[actions.tracks]
+head_yaw = [[0, 0], [0.16, 54], [0.8, 54], [1, 0]]
+head_y = [[0, 0], [0.18, 7], [0.8, 7], [1, 0]]
+head_roll = [[0, 0], [0.18, 16], [0.36, 16], [0.44, 40], [0.7, 40], [0.8, 16], [1, 0]]
+chest_y = [[0, 0], [0.2, 5], [0.8, 5], [1, 0]]
+front_left_y = [[0, 0], [0.24, 22], [0.4, 17], [0.56, 23], [0.72, 18], [0.86, 0], [1, 0]]
+tail_side = [[0, 0], [0.3, 34], [0.6, -30], [0.85, 12], [1, 0]]
+eye_open = [[0, 0], [0.18, 0.15], [0.46, 0.15], [0.52, -0.9], [0.58, 0.1], [0.8, 0.1], [1, 0]]
+
+# Sharpens its claws on the edge of the screen.
+[[actions]]
+on = "wall_idle"
+id = "claws"
+seconds = 1.9
+every = [1.2, 3]
+
+[actions.tracks]
+hips_y = [[0, 0], [0.14, 8], [0.84, 8], [1, 0]]
+chest_y = [[0, 0], [0.14, -4], [0.84, -4], [1, 0]]
+chest_z = [[0, 0], [0.14, 5], [0.84, 5], [1, 0]]
+head_yaw = [[0, 0], [0.14, 46], [0.84, 46], [1, 0]]
+head_roll = [[0, 0], [0.14, 14], [0.84, 14], [1, 0]]
+tail_lift = [[0, 0], [0.14, 20], [0.84, 20], [1, 0]]
+front_left_z = [[0, 0], [0.14, 15], [0.26, -5, "hit"], [0.38, 15], [0.5, -5, "hit"], [0.62, 15], [0.74, -5, "hit"], [1, 0]]
+front_right_z = [[0, 0], [0.14, -5], [0.26, 15], [0.38, -5, "hit"], [0.5, 15], [0.62, -5, "hit"], [0.74, 15], [1, 0]]
+ear_back = [[0, 0], [0.14, 34], [0.84, 34], [1, 0]]
+eye_happy = [[0, 0], [0.18, 1], [0.82, 1], [1, 0]]
+tail_side = [[0, 0], [0.26, 24], [0.5, -24], [0.74, 24], [1, 0]]
+
+# Lets go with its front paws and hangs head down, like a bat.
+[[actions]]
+on = "ceiling_idle"
+seconds = 3.2
+every = [1.2, 3]
+
+[actions.tracks]
+chest_y = [[0, 0], [0.18, 19], [0.3, 16], [0.8, 17], [1, 0]]
+chest_z = [[0, 0], [0.18, -7], [0.8, -7], [1, 0]]
+head_y = [[0, 0], [0.18, 25], [0.3, 21], [0.8, 23], [1, 0]]
+head_z = [[0, 0], [0.18, -9], [0.8, -9], [1, 0]]
+head_yaw = [[0, 0], [0.2, 52], [0.8, 52], [1, 0]]
+head_roll = [[0, 0], [0.36, 0], [0.46, 20], [0.58, 20], [0.68, -16], [0.78, -16], [1, 0]]
+front_left_y = [[0, 0], [0.2, 38], [0.4, 33], [0.6, 39], [0.8, 35], [1, 0]]
+front_right_y = [[0, 0], [0.2, 35], [0.4, 39], [0.6, 33], [0.8, 38], [1, 0]]
+eye_open = [[0, 0], [0.2, 0.15], [0.8, 0.15], [1, 0]]
+tail_side = [[0, 0], [0.25, 30], [0.5, -30], [0.75, 30], [1, 0]]
+
+# Goes low on the bottom edge, and wiggles before a pounce that never comes.
+[[actions]]
+on = "floor_idle"
+seconds = 2.2
+every = [1.4, 3.2]
+
+[actions.tracks]
+chest_y = [[0, 0], [0.18, -8], [0.84, -8], [1, 0]]
+head_y = [[0, 0], [0.18, -13], [0.84, -13], [1, 0]]
+head_z = [[0, 0], [0.18, 5], [0.84, 5], [1, 0]]
+hips_y = [[0, 0], [0.18, 3], [0.84, 3], [1, 0]]
+hips_x = [[0, 0], [0.36, 0], [0.42, 4], [0.49, -4], [0.56, 4], [0.63, -4], [0.7, 4], [0.77, -3], [0.86, 0], [1, 0]]
+ear_out = [[0, 0], [0.2, 22], [0.84, 22], [1, 0]]
+eye_open = [[0, 0], [0.2, 0.15], [0.84, 0.15], [1, 0]]
+tail_side = [[0, 0], [0.25, 30], [0.5, -30], [0.75, 30], [1, 0]]
+
+# The claws catch, and it slips a little before they hold.
+[[actions]]
+on = "edge_enter"
+seconds = 0.55
+
+[actions.tracks]
+squash = [[0, 0], [0.2, -0.14, "hit"], [0.5, 0.07], [1, 0]]
+front_left_z = [[0, 0], [0.18, 7], [0.6, -6], [1, 0]]
+front_right_z = [[0, 0], [0.28, 7], [0.7, -5], [1, 0]]
+ear_back = [[0, 0], [0.25, 44], [1, 0]]
+tail_lift = [[0, 0], [0.3, 30], [1, 0]]

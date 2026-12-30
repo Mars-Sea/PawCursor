@@ -243,9 +243,6 @@ pub struct Cat {
     /// Last reliable direction of pointer travel in the ground plane.
     way: f32,
     turn_side: f32,
-    dash: f32,
-    /// Smooth gallop back to the pointer after a stationary animation finishes (never teleports).
-    catch_up: bool,
     trail: Vec2,
     pace: f32,
     /// Gait state with hysteresis (`running` switches smoothly without jitter).
@@ -364,8 +361,6 @@ impl Cat {
             rest_at: pointer,
             way: 0.0,
             turn_side: 0.0,
-            dash: 0.0,
-            catch_up: false,
             trail: Vec2::ZERO,
             pace: 0.0,
             running: false,
@@ -509,7 +504,6 @@ impl Cat {
         self.speed = 0.0;
         self.vel = Vec2::ZERO;
         self.vel_lag = Spring2::default();
-        self.catch_up = false;
         self.reset_edge();
         self.way = self.heading;
         self.reset_micro_paws();
@@ -518,9 +512,6 @@ impl Cat {
     /// Sets the user-configurable cursor follow speed multiplier in percent (`40..=200`).
     pub fn set_follow_speed(&mut self, percent: u32) {
         self.follow_speed = (f32::from(percent.clamp(40, 200) as u16) / 100.0).clamp(0.4, 2.0);
-        if self.follow_speed < 0.999 {
-            self.dash = 0.0;
-        }
     }
 
     /// Whether the pet is currently performing a stationary long action or chasing the yarn ball.
@@ -537,7 +528,6 @@ impl Cat {
     pub fn set_manner(&mut self, manner: Arc<Manner>) {
         let switched_morphology = self.manner.morphology != manner.morphology;
         self.end_act();
-        self.catch_up = false;
         self.reset_edge();
         self.meow = None;
         self.volume = None;
@@ -575,7 +565,7 @@ impl Cat {
     }
 
     pub fn is_repositioning(&self) -> bool {
-        self.still > 0.45 && self.dash == 0.0 && !self.catch_up && self.nest == NestMode::Active
+        self.still > 0.45 && self.nest == NestMode::Active
     }
 
     pub fn volume_opacity(&self) -> f32 {
@@ -661,8 +651,6 @@ impl Cat {
         self.dizzy = 0.0;
         self.purr = 0.0;
         self.still = 0.0;
-        self.dash = 0.0;
-        self.catch_up = false;
         self.reset_edge();
         self.pointer_vel = Vec2::ZERO;
         self.trail = Vec2::ZERO;
@@ -706,9 +694,8 @@ impl Cat {
         self.still = 0.0;
         self.rest_at = self.pointer;
         self.wake = f32::from(self.native(Trigger::NestLeave));
-        self.catch_up = false;
         self.reset_edge();
-        self.start_catch_up();
+        self.resume_following();
         self.run_hold = 0.0;
         if !self.native(Trigger::NestLeave) {
             return;
@@ -744,7 +731,6 @@ impl Cat {
     /// place on screen is multiplied by `ratio`, while its own shape stays.
     pub fn rescale(&mut self, ratio: f32) {
         let near_pointer = self.nest == NestMode::Active
-            && !self.catch_up
             && !self.is_busy_away()
             && to_screen(self.at - self.pointer, 0.0).length() <= self.manner.motion.follow_distance + 24.0;
         let next_at = if near_pointer {
@@ -804,7 +790,7 @@ impl Cat {
         let shown = |v: f32| v > 0.01;
         let busy = !self.events.layers.is_empty()
             || self.act.is_some()
-            || self.catch_up
+            || self.trailing_pointer()
             || self.edge.drop_timer > 0.0
             || self.edge.hover > 0.05
             || (self.edge.blend > 0.01 && self.edge.blend < 0.99)
@@ -836,16 +822,13 @@ impl Cat {
         }
     }
 
-    /// Starts a smooth gallop back to the pointer whenever the cat is far away
-    /// after a stationary animation, yarn chase, or waking from its nest.
-    pub(super) fn start_catch_up(&mut self) {
+    /// Clear stale steering after an interruption. Travel always uses the same pursuit curve.
+    pub(super) fn resume_following(&mut self) {
         if self.stays() || self.chasing_yarn() {
             return;
         }
         let reach = self.manner.motion.follow_distance;
         if (self.pointer - self.at).length() > reach + 4.0 {
-            self.catch_up = true;
-            self.dash = 0.0;
             self.still = 0.0;
             self.way = (self.pointer - self.at).to_angle();
             self.trail = Vec2::ZERO;
@@ -860,7 +843,7 @@ impl Cat {
         self.heading = wrap(self.heading + self.spin);
         self.spin = 0.0;
         if was_staying {
-            self.start_catch_up();
+            self.resume_following();
         }
     }
 
@@ -869,14 +852,12 @@ impl Cat {
         if let Act::Custom(i) = act {
             self.record_action(i);
             let on = self.manner.actions[i].on;
+            self.edge.trick_side = self.edge.side;
             if on.rests() {
                 self.emit_feedback(on);
             }
         }
         self.act = Some((act, 0.0));
-        if self.stays() {
-            self.catch_up = false;
-        }
     }
 
     /// The pet's own action in the works.
@@ -996,13 +977,12 @@ impl Cat {
         let was_chasing = self.chasing_yarn();
         self.update_yarn(dt, input, prev_left);
         if self.chasing_yarn() {
-            self.catch_up = false;
             self.still = self.still.min(0.2);
             self.rest_at = self.pointer;
         } else if was_chasing {
-            self.start_catch_up();
+            self.resume_following();
         }
-        if self.catch_up || self.trailing_pointer() || (self.stays() && !matches!(self.act, Some((Act::Stretch, _)))) {
+        if self.trailing_pointer() || (self.stays() && !matches!(self.act, Some((Act::Stretch, _)))) {
             self.still = 0.0;
             self.rest_at = self.pointer;
         }
@@ -1011,12 +991,12 @@ impl Cat {
             self.follow_edge(dt);
         } else {
             self.follow(dt);
-            self.clamp_ground_to_edges();
         }
+        self.update_side(dt);
         let was_chasing = self.chasing_yarn();
         self.interact_yarn();
         if was_chasing && !self.chasing_yarn() {
-            self.start_catch_up();
+            self.resume_following();
         }
 
         let rest = |after: f32| if self.still > after { 1.0 } else { 0.0 };
@@ -1196,6 +1176,8 @@ impl Cat {
             * (1.0 - smooth(0.02, 0.14, self.still));
         let anticipation = -self.yaw_rate.signum() * wrap(self.way - self.heading).abs().min(0.85);
         let dot_yaw = mix(-bearing.clamp(-0.85, 0.85), anticipation, lead_turn);
+        // One that walks along under the top edge would turn its face away from the viewer.
+        let dot_yaw = dot_yaw * (1.0 - 0.9 * self.edge.at_ceiling * (1.0 - self.edge.blend));
         let attention = smooth(4.0, 16.0, aim.length()) * (1.0 - self.lie) * (1.0 - self.fall);
         let viewer = wrap(self.heading - FRAC_PI_2).clamp(-0.65, 0.65);
         let target_yaw =
@@ -1277,7 +1259,7 @@ impl Cat {
         // Walk & run/fly/hop with speed-driven stride stretch (1.3x..1.55x) and hysteresis.
         let moving = self.moving();
         if moving > 0.001 {
-            let capped_pace = self.slow_screen_cap(0.0).map_or(self.pace, |cap| self.pace.min(cap));
+            let capped_pace = self.pace.min(self.pursuit_cap());
             let eff_speed = self.speed.max(capped_pace * 0.65);
             let walk_stretch = mix(0.84, 1.55, smooth(25.0, 260.0, eff_speed));
             let run_stretch = mix(1.00, 1.42, smooth(160.0, 720.0, eff_speed));
@@ -1288,7 +1270,7 @@ impl Cat {
             };
             pose = pose.add_delta(&walk_pose, &base, moving * (1.0 - self.run_blend));
             pose = pose.add_delta(&run_pose, &base, moving * self.run_blend);
-            for (action, weight) in self.steps() {
+            for (action, weight) in self.steps().filter(|(a, _)| !a.on.at_edge()) {
                 action.add_to(&mut pose, self.stride, weight);
             }
         }
@@ -1470,7 +1452,9 @@ impl Cat {
         }
 
         // The pet's own action, on top of whatever it is doing.
-        if let Some((Act::Custom(i), t)) = self.act {
+        if let Some((Act::Custom(i), t)) = self.act
+            && !self.manner.actions[i].on.at_edge()
+        {
             let action = &self.manner.actions[i];
             let u = t / action.seconds;
             let weight = 1.0 - self.ball;
@@ -1483,7 +1467,7 @@ impl Cat {
             }
         }
 
-        for (a, u) in self.layers() {
+        for (a, u) in self.layers().filter(|(a, _)| !a.on.at_edge()) {
             a.add_to(&mut pose, u, 1.);
             for (i, ch) in [Channel::ReachLeft, Channel::ReachRight].into_iter().enumerate() {
                 if a.moves(ch) {
@@ -1535,6 +1519,8 @@ impl Cat {
         self.manner.actions.iter().filter_map(move |action| match action.on {
             Trigger::Walk => Some((action, moving * (1.0 - self.run_blend))),
             Trigger::Run => Some((action, moving * self.run_blend)),
+            Trigger::WallMove => Some((action, moving * self.edge.at_wall)),
+            Trigger::CeilingMove => Some((action, moving * self.edge.at_ceiling)),
             _ => None,
         })
     }
@@ -1589,19 +1575,25 @@ impl Cat {
             Trigger::Sitting => self.sit > 0.5 && self.lie < 0.5 && self.still > 0.1,
             Trigger::Lying => self.lie > 0.5 && self.sleep < 0.5,
             Trigger::Sleeping => self.sleep > 0.5,
+            Trigger::WallIdle | Trigger::CeilingIdle | Trigger::FloorIdle => {
+                self.edge.trick_side == self.edge.side && (self.edge.side.is_none() || self.still_at_edge() > 0.1)
+            }
             _ => true,
         }
     }
 
     /// Now and then does one of the pet's own actions for how it rests.
     fn play_tricks(&mut self) {
+        let at_edge = self.edge_idle();
         let busy = self.act.is_some()
-            || self.on_edge()
+            || (self.on_edge() && at_edge.is_none())
             || self.meow.is_some()
             || (self.speed > 2.0 && !self.is_repositioning())
             || self.ball.max(self.stretch).max(self.loading) > 0.05;
         let way = if busy {
             None
+        } else if at_edge.is_some() {
+            at_edge
         } else if self.sleep > 0.95 {
             Some(Trigger::Sleeping)
         } else if self.lie > 0.95 && self.sleep < 0.05 {
@@ -1710,11 +1702,7 @@ impl Cat {
             Some((Act::Purr | Act::Fall, _)) => false,
             _ => true,
         };
-        if ready
-            && self.dash == 0.0
-            && !self.catch_up
-            && let Some((mask, trigger, at)) = self.clicks.pop_front()
-        {
+        if ready && let Some((mask, trigger, at)) = self.clicks.pop_front() {
             let chained = matches!(self.act, Some((Act::Paw(_), _)));
             let own = self.select_primary(trigger, at);
             if own.is_some() || self.native(trigger) {
@@ -1873,10 +1861,11 @@ impl Cat {
                     t += dt;
                     let action = &self.manner.actions[i];
                     let u = (t / action.seconds).min(1.0);
+                    let side = self.side_of(action);
                     let turned = |channel| action.value(channel, u).to_radians();
-                    self.spin = turned(Channel::Turn);
+                    self.spin = turned(Channel::Turn) * side;
                     self.flip = turned(Channel::Flip);
-                    self.barrel = turned(Channel::Roll);
+                    self.barrel = turned(Channel::Roll) * side;
                     let shown = smooth(0.0, 0.2, t) * (1.0 - smooth(action.seconds - 0.25, action.seconds, t));
                     match action.effect {
                         Some(Effect::Hearts) => hearts = shown,
@@ -1950,7 +1939,7 @@ impl Cat {
         // Couple animation speed directly to both cat speed and pointer velocity
         // so fast sweeps & drags visibly accelerate the legs right away without
         // overspinning legs under slower follow-speed caps.
-        let capped_pace = self.slow_screen_cap(0.0).map_or(self.pace, |cap| self.pace.min(cap));
+        let capped_pace = self.pace.min(self.pursuit_cap());
         let drive = self.speed.max(capped_pace * 0.72);
         let boost = 1.0 + 0.35 * smooth(240.0, 1100.0, capped_pace);
         ((drive / step) * boost).clamp(lo, hi) * self.manner.motion.stride_rate
@@ -2124,8 +2113,8 @@ mod tests {
             slow.stride_rate()
         );
         assert!(fast.run_blend > 0.85 && slow.run_blend < 0.05);
-        // Even at 620 units/s, fast follow stays close behind the cursor instead of trailing far behind.
-        assert!((fast.target() - fast.at).length() < REACH + 30.0);
+        // At the standard pursuit rate, a steady sweep trails by about 80 ms.
+        assert!((45.0..55.0).contains(&((fast.target() - fast.at).length() - REACH)));
 
         // Fast drag also accelerates chase & gait cleanly.
         let mut drag = Cat::new(Vec2::ZERO);
@@ -2135,7 +2124,7 @@ mod tests {
             drag.update(DT, Input { buttons: [true, false, false], ..Input::at(pd) });
         }
         assert!(drag.stride_rate() > 3.5, "fast drag stride_rate={}", drag.stride_rate());
-        assert!((drag.target() - drag.at).length() < REACH + 25.0);
+        assert!((39.0..49.0).contains(&((drag.target() - drag.at).length() - REACH)));
     }
 
     #[test]

@@ -23,7 +23,6 @@ MAX_GLIBC_VERSION="${MAX_GLIBC_VERSION:-2.28}"
 SKIP_APPIMAGE="${SKIP_APPIMAGE:-0}"
 
 ICON_PNG="$ROOT/assets/icon/pawcursor-256.png"
-ICON_SVG="$ROOT/web/public/favicon.svg"
 
 if [ ! -f "$BIN_PATH" ]; then
   echo "ERROR: binary not found: $BIN_PATH" >&2
@@ -91,15 +90,11 @@ mkdir -p \
   "$DEB_STAGE/DEBIAN" \
   "$DEB_STAGE/usr/bin" \
   "$DEB_STAGE/usr/share/applications" \
-  "$DEB_STAGE/usr/share/icons/hicolor/256x256/apps" \
-  "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps"
+  "$DEB_STAGE/usr/share/icons/hicolor/256x256/apps"
 
 install -m 0755 "$BIN_PATH" "$DEB_STAGE/usr/bin/pawcursor"
 ln -s pawcursor "$DEB_STAGE/usr/bin/cat-cursor"
 install -m 0644 "$ICON_PNG" "$DEB_STAGE/usr/share/icons/hicolor/256x256/apps/pawcursor.png"
-if [ -f "$ICON_SVG" ]; then
-  install -m 0644 "$ICON_SVG" "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps/pawcursor.svg"
-fi
 
 cat > "$DEB_STAGE/usr/share/applications/pawcursor.desktop" <<'EOF'
 [Desktop Entry]

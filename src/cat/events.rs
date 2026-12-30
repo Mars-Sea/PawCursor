@@ -150,7 +150,8 @@ impl Cat {
         })
     }
     pub(crate) fn extra(&self, ch: Channel) -> f32 {
-        self.layers().map(|(a, u)| a.value(ch, u)).sum()
+        let side = |a| if matches!(ch, Channel::Turn | Channel::Roll) { self.side_of(a) } else { 1. };
+        self.layers().map(|(a, u)| a.value(ch, u) * side(a)).sum()
     }
     pub(crate) fn extra_effect(&self, e: Effect) -> f32 {
         self.layers()
@@ -301,7 +302,7 @@ impl Cat {
         } else {
             Posture::Stand
         };
-        if c.posture.is_some_and(|p| p != state) {
+        if c.posture.is_some_and(|p| p != state) || (c.edge.is_some() && c.edge != self.edge_side()) {
             return false;
         }
         if let (Some(count), Some(w)) = (c.recent_count_min, c.within) {

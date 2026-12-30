@@ -4,7 +4,7 @@
 //! while passing freely across inner borders shared by adjacent displays.
 
 use super::*;
-use crate::pet::{CeilingMode, EdgeIdle, ResolvedEdgeHabits, WallMode};
+use crate::pet::{CeilingMode, EdgeIdle, EdgeSide, ResolvedEdgeHabits, WallMode};
 use glam::DVec2;
 
 /// Distance from an outer screen edge (in cat units) to latch onto it.
@@ -24,6 +24,27 @@ const CEILING_UPRIGHT_OFFSET: f32 = 52.0;
 const SIDE_UPRIGHT_MARGIN: f32 = 42.0;
 /// Bottom-edge ground padding so paws rest cleanly on the bottom bezel.
 const BOTTOM_FLOOR_MARGIN: f32 = 6.0;
+/// How near the pointer comes to an edge for a pet that stays on its feet to
+/// be at it, and how far it goes for the pet to be away again.
+const TOUCH: [f32; 2] = [30.0, 46.0];
+/// The same for the pet, beyond where its margin stops it. It stands behind
+/// the pointer, so at the bottom it never gets as near as the margin.
+const STANDS_BY: [f32; 2] = [36.0, 52.0];
+/// How far from a wall one stands to do something with it: near enough for the
+/// front paws, and not so near that its nose is out of the screen.
+const BY_WALL: f32 = 50.0;
+/// Where one stands below the top that has something to do there, which nobody
+/// would see with its head out of the screen.
+const BELOW_TOP: f32 = 92.0;
+/// Forward reach projected onto the ground when facing out from the top.
+pub(super) const TOP_REACH: f32 = 0.8;
+/// The same for one that hovers there.
+const HOVER_BELOW_TOP: f32 = 84.0;
+/// How far off the pointer is when it is no longer just the pet keeping ahead
+/// of it, or behind.
+const LEFT_BEHIND: f32 = 44.0;
+/// How far it looks out of the screen when it faces a wall, in radians.
+const WALL_TURN: f32 = 0.2;
 
 /// Outer physical boundaries of the active display in cat-unit screen coordinates.
 /// Each boolean is `true` only when no adjacent display sits across that edge at
@@ -147,6 +168,17 @@ pub(crate) struct EdgeState {
     pub swing_vel: f32,
     /// Last pointer screen position when a drop occurred, to detect deliberate re-engagement.
     pub drop_pointer: Vec2,
+    /// The border it is at, held there or on its feet, and how much of it is.
+    pub side: Option<EdgeSide>,
+    pub at_wall: f32,
+    pub at_ceiling: f32,
+    /// `-1` for the left wall, `+1` for the right one.
+    pub wall_sign: f32,
+    /// Whether it has the viewer on its right, which is where its left is then
+    /// for all it does at an edge.
+    pub mirrored: bool,
+    /// Where it began the trick it does, which ends when it leaves.
+    pub trick_side: Option<EdgeSide>,
 }
 
 impl Default for EdgeState {
@@ -167,6 +199,12 @@ impl Default for EdgeState {
             swing: 0.0,
             swing_vel: 0.0,
             drop_pointer: Vec2::ZERO,
+            side: None,
+            at_wall: 0.0,
+            at_ceiling: 0.0,
+            wall_sign: -1.0,
+            mirrored: false,
+            trick_side: None,
         }
     }
 }
@@ -179,9 +217,160 @@ impl Cat {
         }
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn screen_bounds(&self) -> Option<ScreenBounds> {
+        self.screen_bounds
+    }
+
     /// Which outer screen surface the pet is currently latched onto.
     pub fn surface_edge(&self) -> SurfaceEdge {
         self.edge.surface
+    }
+
+    /// Which border of the screen it is at, whether it climbs there or stands.
+    pub fn edge_side(&self) -> Option<EdgeSide> {
+        self.edge.side
+    }
+
+    /// Finds out which border it is at now, once it has moved.
+    pub(super) fn update_side(&mut self, dt: f32) {
+        let side = match self.edge.surface {
+            SurfaceEdge::LeftWall | SurfaceEdge::RightWall => Some(EdgeSide::Wall),
+            SurfaceEdge::Ceiling => Some(EdgeSide::Ceiling),
+            SurfaceEdge::Ground => self.stands_at(),
+        };
+        if self.edge.surface == SurfaceEdge::LeftWall {
+            self.edge.wall_sign = -1.0;
+        } else if self.edge.surface == SurfaceEdge::RightWall {
+            self.edge.wall_sign = 1.0;
+        }
+        if side != self.edge.side {
+            self.edge.side = side;
+            if side.is_some() {
+                self.emit(Trigger::EdgeEnter);
+            }
+        }
+        let across = self.heading.cos();
+        if across.abs() > 0.25 {
+            self.edge.mirrored = across > 0.0;
+        }
+        let on = |at| f32::from(side == Some(at));
+        self.edge.at_wall = ease(self.edge.at_wall, on(EdgeSide::Wall), 11.0, dt);
+        self.edge.at_ceiling = ease(self.edge.at_ceiling, on(EdgeSide::Ceiling), 11.0, dt);
+    }
+
+    /// The border a pet on its feet stands at. One that climbs is not at a wall
+    /// before it holds on to it, but the floor is there for all of them.
+    fn stands_at(&mut self) -> Option<EdgeSide> {
+        let bounds = self.screen_bounds?;
+        if self.edge_blocked() {
+            return None;
+        }
+        let habits = self.manner.edge_habits();
+        let (ptr, at) = (to_screen(self.pointer, 0.0), self.screen());
+        let near = |side, there: bool, pointer: f32, pet: f32| {
+            let far = usize::from(self.edge.side == Some(side));
+            (there && pointer <= TOUCH[far] && pet <= STANDS_BY[far]).then_some((side, pointer))
+        };
+        let grounded = habits.wall == WallMode::None;
+        let left = near(
+            EdgeSide::Wall,
+            bounds.left && grounded,
+            ptr.x - bounds.min.x,
+            at.x - bounds.min.x - SIDE_UPRIGHT_MARGIN,
+        );
+        let right = near(
+            EdgeSide::Wall,
+            bounds.right && grounded,
+            bounds.max.x - ptr.x,
+            bounds.max.x - at.x - SIDE_UPRIGHT_MARGIN,
+        );
+        let top = near(
+            EdgeSide::Ceiling,
+            bounds.top && habits.ceiling == CeilingMode::None,
+            ptr.y - bounds.min.y,
+            at.y - bounds.min.y - CEILING_UPRIGHT_OFFSET,
+        );
+        let bottom = near(
+            EdgeSide::Floor,
+            bounds.bottom,
+            bounds.max.y - ptr.y,
+            bounds.max.y - at.y - BOTTOM_FLOOR_MARGIN,
+        );
+        if left.is_some() || right.is_some() {
+            self.edge.wall_sign = if left.is_some() { -1.0 } else { 1.0 };
+        }
+        // In a corner it stays with what it is at.
+        let found = [left, right, top, bottom].into_iter().flatten();
+        let now = self.edge.side;
+        found.min_by(|a, b| (now != Some(a.0), a.1).partial_cmp(&(now != Some(b.0), b.1)).unwrap()).map(|(side, _)| side)
+    }
+
+    /// Whether it stands at `side` on its feet, and has something to do there.
+    fn stands_with_act_at(&self, side: EdgeSide) -> bool {
+        let (idle, moves) = match side {
+            EdgeSide::Wall => (Trigger::WallIdle, Trigger::WallMove),
+            EdgeSide::Ceiling => (Trigger::CeilingIdle, Trigger::CeilingMove),
+            EdgeSide::Floor => return false,
+        };
+        !self.on_edge() && self.edge.side == Some(side) && (self.manner.does(idle) || self.manner.does(moves))
+    }
+
+    /// The way to a wall that it stands at to do something with.
+    pub(super) fn faces_wall(&self) -> Option<f32> {
+        let faces = self.stands_with_act_at(EdgeSide::Wall) && self.manner.does(Trigger::WallIdle) && !self.resting();
+        faces.then_some(FRAC_PI_2 + self.edge.wall_sign * (WALL_TURN - FRAC_PI_2))
+    }
+
+    /// Where to follow to instead of the pointer, to stand right at the edge.
+    pub(super) fn edge_target(&self, target: Vec2) -> Vec2 {
+        let Some(bounds) = self.screen_bounds else { return target };
+        let reach = self.manner.motion.follow_distance;
+        if self.stands_with_act_at(EdgeSide::Wall) {
+            let wall = if self.edge.wall_sign < 0.0 { bounds.min.x } else { bounds.max.x };
+            vec2(wall + self.edge.wall_sign * (reach * WALL_TURN.cos() - BY_WALL), target.y)
+        } else if !self.on_edge() && self.edge.side == Some(EdgeSide::Ceiling) {
+            let below = if self.stands_with_act_at(EdgeSide::Ceiling) { BELOW_TOP } else { CEILING_UPRIGHT_OFFSET };
+            vec2(target.x, to_ground(vec2(0.0, bounds.min.y + below)).y + reach * TOP_REACH)
+        } else {
+            target
+        }
+    }
+
+    /// Seconds it has been still at the edge it is at.
+    pub(super) fn still_at_edge(&self) -> f32 {
+        if self.on_edge() {
+            if self.edge.blend > 0.9 { self.edge.idle_time } else { 0.0 }
+        } else if self.sit < 0.5 {
+            self.still
+        } else {
+            0.0
+        }
+    }
+
+    /// The trigger for what it does now and then at the edge it is at.
+    pub(super) fn edge_idle(&self) -> Option<Trigger> {
+        let on = match self.edge.side? {
+            EdgeSide::Wall => Trigger::WallIdle,
+            EdgeSide::Ceiling => Trigger::CeilingIdle,
+            EdgeSide::Floor => Trigger::FloorIdle,
+        };
+        (self.manner.does(on) && self.still_at_edge() > 0.5 && self.sit < 0.05).then_some(on)
+    }
+
+    /// `-1` for an action that is to be done the other way around.
+    pub(super) fn side_of(&self, action: &Action) -> f32 {
+        if self.edge.mirrored && action.on.at_edge() { -1.0 } else { 1.0 }
+    }
+
+    /// Whether anything else keeps it from the edges.
+    fn edge_blocked(&self) -> bool {
+        self.nest != NestMode::Active
+            || self.chasing_yarn()
+            || self.stays()
+            || self.ball > 0.1
+            || self.fall > 0.1
+            || self.dizzy > 0.1
     }
 
     pub(crate) fn edge_tilt(&self) -> f32 {
@@ -247,14 +436,7 @@ impl Cat {
             }
         }
 
-        let blocked = self.nest != NestMode::Active
-            || self.chasing_yarn()
-            || self.stays()
-            || self.ball > 0.1
-            || self.fall > 0.1
-            || self.dizzy > 0.1;
-
-        if blocked {
+        if self.edge_blocked() {
             if self.edge.surface != SurfaceEdge::Ground {
                 self.edge.surface = SurfaceEdge::Ground;
                 self.edge.idle_time = 0.0;
@@ -286,11 +468,8 @@ impl Cat {
                 {
                     self.edge.surface = cand;
                     self.edge.idle_time = 0.0;
-                    self.dash = 0.0;
-                    self.catch_up = false;
                     self.still = 0.0;
                     self.rest_at = self.pointer;
-                    // Pick an intuitive initial travel direction when latching.
                     self.edge.along_dir = match cand {
                         SurfaceEdge::LeftWall | SurfaceEdge::RightWall => {
                             if ptr.y <= cat_pos.y { 1.0 } else { -1.0 }
@@ -300,7 +479,9 @@ impl Cat {
                         }
                         SurfaceEdge::Ground => 1.0,
                     };
-                    self.body.kick(|p| p.squash -= 0.06 * self.manner.motion.bounce);
+                    if self.native(Trigger::EdgeEnter) {
+                        self.body.kick(|p| p.squash -= 0.06 * self.manner.motion.bounce);
+                    }
                 }
             }
             current => {
@@ -321,7 +502,7 @@ impl Cat {
                     self.edge.surface = SurfaceEdge::Ground;
                     self.edge.idle_time = 0.0;
                     self.body.kick(|p| p.squash -= 0.06 * self.manner.motion.bounce);
-                    self.start_catch_up();
+                    self.resume_following();
                 } else {
                     // Track idle time on the edge for explicit `EdgeIdle::Drop` pets.
                     let active = input.buttons.contains(&true) || self.pace > 18.0;
@@ -344,11 +525,14 @@ impl Cat {
                             SurfaceEdge::Ceiling => landing.y = (bounds.min.y + CEILING_UPRIGHT_OFFSET + 16.0).min(bounds.max.y - BOTTOM_FLOOR_MARGIN),
                             SurfaceEdge::Ground => {}
                         }
-                        self.body.kick(|p| {
-                            p.squash += 0.10;
-                            p.pelvis.y += 8.0;
-                            p.chest.y += 10.0;
-                        });
+                        self.emit(Trigger::EdgeDrop);
+                        if self.native(Trigger::EdgeDrop) {
+                            self.body.kick(|p| {
+                                p.squash += 0.10;
+                                p.pelvis.y += 8.0;
+                                p.chest.y += 10.0;
+                            });
+                        }
                         // Smoothly drop toward the landing spot instead of snapping.
                         let dir_to = landing - self.screen();
                         if dir_to.length() > 4.0 {
@@ -413,6 +597,22 @@ impl Cat {
         }
     }
 
+    /// Turns the way it goes along the edge, by where the pointer is from it if
+    /// that is far off, and else by the way the pointer itself goes.
+    fn face_along(&mut self, gap: f32, travel: f32) {
+        if gap.abs() > LEFT_BEHIND {
+            self.edge.along_dir = gap.signum();
+        } else if travel.abs() > 3.5 {
+            self.edge.along_dir = travel.signum();
+        } else if self.edge.side == Some(EdgeSide::Wall)
+            && self.edge.idle_time > 0.35
+            && self.manner.does(Trigger::WallIdle)
+        {
+            // Head up is the way for all it does there to look right.
+            self.edge.along_dir = 1.0;
+        }
+    }
+
     /// Locomotion while latched onto a left wall, right wall, or top ceiling edge.
     pub(super) fn follow_edge(&mut self, dt: f32) {
         let Some(bounds) = self.screen_bounds else { return };
@@ -424,10 +624,8 @@ impl Cat {
         let (target_screen, goal_heading, along_delta) = match self.edge.surface {
             SurfaceEdge::LeftWall => {
                 let dy = ptr.y - cur.y;
-                if dy.abs() > 6.0 {
-                    // Up on screen is negative dy -> `along_dir = +1.0` (climbing up).
-                    self.edge.along_dir = if dy < 0.0 { 1.0 } else { -1.0 };
-                }
+                // Up on screen is negative -> `along_dir = +1.0` (climbing up).
+                self.face_along(-dy, -self.trail.y);
                 match habits.wall {
                     WallMode::Hover => {
                         let tx = (ptr.x + 36.0).clamp(bounds.min.x + SIDE_UPRIGHT_MARGIN, bounds.max.x - SIDE_UPRIGHT_MARGIN);
@@ -447,9 +645,7 @@ impl Cat {
             }
             SurfaceEdge::RightWall => {
                 let dy = ptr.y - cur.y;
-                if dy.abs() > 6.0 {
-                    self.edge.along_dir = if dy < 0.0 { 1.0 } else { -1.0 };
-                }
+                self.face_along(-dy, -self.trail.y);
                 match habits.wall {
                     WallMode::Hover => {
                         let tx = (ptr.x - 36.0).clamp(bounds.min.x + SIDE_UPRIGHT_MARGIN, bounds.max.x - SIDE_UPRIGHT_MARGIN);
@@ -469,9 +665,7 @@ impl Cat {
             }
             SurfaceEdge::Ceiling => {
                 let dx = ptr.x - cur.x;
-                if dx.abs() > 6.0 {
-                    self.edge.along_dir = if dx >= 0.0 { 1.0 } else { -1.0 };
-                }
+                self.face_along(dx, self.trail.x);
                 let min_x = bounds.min.x + SIDE_UPRIGHT_MARGIN;
                 let max_x = bounds.max.x - SIDE_UPRIGHT_MARGIN;
                 match habits.ceiling {
@@ -484,9 +678,15 @@ impl Cat {
                     }
                     CeilingMode::Hover => {
                         let tx = (ptr.x - self.edge.along_dir * 32.0).clamp(min_x, max_x);
-                        let ty = bounds.min.y + CEILING_UPRIGHT_OFFSET;
-                        let heading = (self.pointer - self.at).to_angle();
-                        (vec2(tx, ty), heading, dx)
+                        if self.manner.does(Trigger::CeilingIdle) || self.manner.does(Trigger::CeilingMove) {
+                            // From below the pointer it would only show its back.
+                            let toward = if self.edge.idle_time > 0.35 { 0.75 } else { 0.25 };
+                            let heading = FRAC_PI_2 - self.edge.along_dir * (FRAC_PI_2 - toward);
+                            (vec2(tx, bounds.min.y + HOVER_BELOW_TOP), heading, dx)
+                        } else {
+                            let heading = (self.pointer - self.at).to_angle();
+                            (vec2(tx, bounds.min.y + CEILING_UPRIGHT_OFFSET), heading, dx)
+                        }
                     }
                     CeilingMode::Crawl | CeilingMode::Cling | CeilingMode::None => {
                         let tx = (ptr.x - self.edge.along_dir * 32.0).clamp(min_x, max_x);
@@ -500,22 +700,14 @@ impl Cat {
             SurfaceEdge::Ground => return,
         };
 
-        // Match the user's configured follow speed so screen edges never feel
-        // sluggish compared to open-desktop tracking (and slower presets stay relaxed).
-        let s = self.follow_speed;
-        let diff = target_screen - cur;
-        let rate = 24.0 * self.follow_rate_scale();
-        let max_speed = self
-            .slow_screen_cap(diff.length())
-            .unwrap_or_else(|| 1150.0_f32.max((self.pace * 1.15).min(2400.0)) * s);
-        let step = (diff * (1.0 - (-rate * dt).exp())).clamp_length_max(max_speed * dt);
-        let next_screen = cur + step;
-        self.at = to_ground(next_screen);
-
         // Smooth heading turn along the surface.
         let turn_err = wrap(goal_heading - self.heading);
         let turn_step = (14.0 * self.manner.motion.turn_speed * dt).min(turn_err.abs());
         self.heading = wrap(self.heading + turn_err.signum() * turn_step);
+        let diff = target_screen - cur;
+        let step = self.pursuit_step(diff.length(), wrap(goal_heading - self.heading), dt);
+        let next_screen = cur + diff.normalize_or_zero() * step;
+        self.at = to_ground(next_screen);
         self.way = self.heading;
         self.yaw_rate = (turn_err * 8.0).clamp(-8.0, 8.0);
         self.yaw_lag = ease(self.yaw_lag, 0.0, 12.0, dt);
@@ -600,7 +792,28 @@ impl Cat {
     }
 
     /// Blends wall-climbing, ceiling-hanging, clinging, or hovering pose deltas onto `pose`.
+    /// The pet's own bearing and actions at the edge go on top of those.
     pub(super) fn apply_edge_pose(&self, pose: &mut Pose) {
+        self.hold_to_edge(pose);
+        if self.edge.mirrored {
+            *pose = pose.mirrored();
+        }
+        let upright = (1.0 - self.ball) * (1.0 - self.fall);
+        for (name, weight) in [(PoseName::Wall, self.edge.at_wall), (PoseName::Ceiling, self.edge.at_ceiling)] {
+            let weight = weight * upright * (1.0 - self.sit);
+            if weight > 0.005 {
+                *pose = pose.lerp(&self.manner.own(name, *pose), weight);
+            }
+        }
+        for (action, u, weight) in self.part_actions().filter(|(a, ..)| a.on.at_edge()) {
+            action.add_to(pose, u, weight * upright);
+        }
+        if self.edge.mirrored {
+            *pose = pose.mirrored();
+        }
+    }
+
+    fn hold_to_edge(&self, pose: &mut Pose) {
         if self.edge.blend <= 0.005 {
             return;
         }

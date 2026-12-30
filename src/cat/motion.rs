@@ -1,6 +1,7 @@
 //! Pointer travel, steering and foot cadence are distinct. In particular, the
 //! velocity created by changing sides must never feed back into steering.
 use super::*;
+use crate::pet::EdgeSide;
 
 impl Cat {
     pub(super) fn track(&mut self, delta: Vec2, dt: f32) {
@@ -12,21 +13,6 @@ impl Cat {
             self.way = self.heading;
             self.trail = Vec2::ZERO;
         }
-        // A large sample during a sweep is not a teleport. Only dash from
-        // rest at standard/fast speeds; slower presets smoothly jog over instead.
-        if travel > 3.5 {
-            if travel > 480.0
-                && self.pace < 120.0
-                && self.dash == 0.0
-                && !self.catch_up
-                && !self.held[0]
-                && self.follow_speed >= 0.999
-            {
-                self.start_dash();
-            } else {
-                self.dash = 0.0;
-            }
-        }
         let rate = travel / dt.max(0.0001);
         self.pace = ease(self.pace, rate.min(MAX_SPEED), if rate > self.pace { 22.0 } else { 10.0 }, dt);
         self.pointer_vel = self.pointer_vel.lerp(delta / dt.max(0.0001), 1.0 - (-30.0 * dt).exp());
@@ -34,14 +20,6 @@ impl Cat {
         self.trail = (self.trail * (-6.0 * dt).exp() + screen).clamp_length_max(10.0);
         if self.trail.length() > 3.5 {
             self.way = to_ground(self.trail).to_angle();
-        }
-    }
-
-    pub(super) fn start_dash(&mut self) {
-        let distance = to_screen(self.pointer - self.at, 0.0).length();
-        if distance > 145.0 {
-            self.dash = distance * 6.0;
-            self.way = (self.pointer - self.at).to_angle();
         }
     }
 
@@ -69,36 +47,37 @@ impl Cat {
         }
     }
 
-    /// Exponential tracking rate factor relative to the 100% standard preset.
-    /// Below 100%, drops steeply so slower presets (80%, 60%, 40%) visibly trail
-    /// and decelerate gently; above 100%, tightens briskly.
-    pub(super) fn follow_rate_scale(&self) -> f32 {
+    pub(super) fn pursuit_cap(&self) -> f32 {
         let s = self.follow_speed;
-        if s >= 1.0 {
-            s * s
-        } else {
-            let slow = ((1.0 - s) / 0.6).clamp(0.0, 1.0);
-            0.045_f32.powf(slow)
-        }
+        let sprint = (self.pace * 1.15 - 1200.0).clamp(0.0, 600.0);
+        (1200.0 + sprint * s.min(1.0)) * s * s * s.min(1.0).sqrt()
     }
 
-    /// Maximum screen-space travel speed (cat units/sec) for presets below 100%.
-    /// Returns `None` at 100% and above, which use tight cursor-replacement tracking.
-    pub(super) fn slow_screen_cap(&self, screen_pull: f32) -> Option<f32> {
+    /// Screen-space travel toward the desired stance, shared by ground and bezel.
+    /// At 100% the old post-animation gallop closed 17.5% of the gap per 60 Hz tick.
+    /// Convert that fraction to a time constant so higher refresh rates feel the same.
+    pub(super) fn pursuit_step(&self, lag: f32, facing_error: f32, dt: f32) -> f32 {
         let s = self.follow_speed;
-        if s >= 0.999 {
-            return None;
-        }
-        let t = ((s - 0.4) / 0.6).clamp(0.0, 1.0);
-        let base = 170.0 * 5.7_f32.powf(t);
-        let long_range = (screen_pull - 700.0).max(0.0) * (0.16 * s);
-        Some(base + long_range)
+        let scale = s * s;
+        let rate = -60.0 * 0.825_f32.ln() * scale * s.max(1.0);
+        let launch = mix(1.0, 0.25, smooth(0.45, 1.45, facing_error.abs()));
+        // Give slow pets room to trail. Even a sustained sweep across monitors
+        // must eventually raise the speed budget enough to keep up.
+        let cap = self.pursuit_cap() + (lag - 360.0).max(0.0) + (lag - 700.0).max(0.0) * 3.0;
+        (lag * (1.0 - (-rate * dt).exp())).min(cap * dt) * launch
     }
 
-    /// True while actively traveling across the desktop to reach a distant pointer
-    /// under a slower follow speed preset (prevents premature idle/sit mid-walk).
+    /// Keep walking until close enough to settle into the idle stance.
     pub(super) fn trailing_pointer(&self) -> bool {
-        if self.resting() || self.stays() || self.chasing_yarn() || self.on_edge() || self.nest != NestMode::Active {
+        // At the top it cannot get any nearer to the pointer, and has arrived.
+        let kept_off = self.edge.side == Some(EdgeSide::Ceiling);
+        if self.resting()
+            || self.stays()
+            || self.chasing_yarn()
+            || self.on_edge()
+            || kept_off
+            || self.nest != NestMode::Active
+        {
             return false;
         }
         let offset = self.pointer - self.at;
@@ -112,13 +91,9 @@ impl Cat {
     }
 
     pub(super) fn follow(&mut self, dt: f32) {
-        // Input can enter a stationary animation on the same tick as a jump.
-        if self.stays() || self.dragging {
-            self.dash = 0.0;
-        }
         let before = self.at;
         let chasing = self.chasing_yarn();
-        let target = self.chase_target();
+        let target = if chasing { self.chase_target() } else { self.edge_target(self.chase_target()) };
         let gap = target - self.at;
         let dist = gap.length();
         let reach = if chasing { 24.0 } else { self.manner.motion.follow_distance };
@@ -126,35 +101,30 @@ impl Cat {
         let screen_dist = to_screen(gap, 0.0).length();
         let screen_lag = if dist > 1e-4 { screen_dist * (pull / dist) } else { 0.0 };
         let resting = self.resting() && !chasing;
-        let trailing = !chasing && !resting && !self.stays() && self.dash == 0.0 && !self.catch_up && screen_lag > 20.0;
+        let trailing = !chasing && !resting && !self.stays() && screen_lag > 20.0;
         if trailing {
             self.way = gap.to_angle();
         }
         let side = if self.way.cos() < -0.01 { 1.0 } else { -1.0 };
         let face = FRAC_PI_2 + side * 0.65;
-        let stopped =
-            !chasing && !self.catch_up && !trailing && (self.still > 0.46 || self.loading > 0.1) && self.dash == 0.0;
-        let calling = self.meow.is_some() && self.pace < 25.0 && !chasing && !self.catch_up && !trailing;
+        let stopped = !chasing && !trailing && (self.still > 0.46 || self.loading > 0.1);
+        let calling = self.meow.is_some() && self.pace < 25.0 && !chasing && !trailing;
         let goal = if matches!(self.act, Some((Act::Stretch, _))) {
             FRAC_PI_2 + side * 1.05
-        } else if (self.aims() || chasing || self.catch_up || trailing) && dist > 4.0 {
+        } else if (self.aims() || chasing || trailing) && dist > 4.0 {
             gap.to_angle()
         } else if calling {
             FRAC_PI_2 + side * 0.22
         } else if stopped {
-            face
-        } else if self.dash > 0.0 && dist > reach {
-            gap.to_angle()
+            self.faces_wall().unwrap_or(face)
         } else {
             self.way
         };
         if !self.stays() || matches!(self.act, Some((Act::Stretch, _))) {
             let s = self.follow_speed;
             let turn_boost = if s > 1.0 { 1.0 + (s - 1.0) * 0.6 } else { 1.0 };
-            let rate = if self.aims() || calling || chasing || self.catch_up {
+            let rate = if self.aims() || calling || chasing || trailing {
                 19.0
-            } else if trailing {
-                12.0 * s.max(0.65)
             } else if stopped {
                 5.5
             } else {
@@ -173,91 +143,52 @@ impl Cat {
             // Pull only when the target has cleared the nose. Inside reach,
             // give the cat time to pivot and step aside instead of backing up.
             let s = self.follow_speed;
-            let rate_scale = self.follow_rate_scale();
             if chasing {
-                // Run briskly after the rolling toy ball (capped so you enjoy watching the sprint!).
-                let rate = 11.0 * rate_scale.clamp(0.45, 1.8);
-                let cap = self.slow_screen_cap(screen_lag).map_or(980.0 * s, |c| (c * 1.45).min(980.0));
+                // Toy play has its own sprint limit.
+                let slow = ((1.0 - s) / 0.6).clamp(0.0, 1.0);
+                let scale = if s < 1.0 { 0.045_f32.powf(slow) } else { s * s };
+                let rate = 11.0 * scale.clamp(0.45, 1.8);
+                let cap = if s < 1.0 {
+                    let walk = 170.0 * 5.7_f32.powf(1.0 - slow) + (screen_lag - 700.0).max(0.0) * (0.16 * s);
+                    (walk * 1.45).min(980.0)
+                } else {
+                    980.0 * s
+                };
                 let desired = gap.normalize_or_zero() * pull * (1.0 - (-rate * dt).exp());
                 let step = desired.clamp_length_max(cap * dt);
                 self.at += step;
-            } else if self.catch_up {
-                // Gallop briskly back to the pointer after a stationary animation, yarn chase,
-                // or waking from the nest instead of snapping across the screen.
-                if pull <= 1.0 {
-                    self.catch_up = false;
-                } else {
-                    self.way = gap.to_angle();
-                    let screen_dist = screen_dist.max(1e-4);
-                    let screen_pull = screen_lag;
-                    let facing_err = wrap(self.way - self.heading).abs();
-                    let launch = mix(0.25, 1.0, 1.0 - smooth(0.45, 1.45, facing_err));
-                    let max_speed = self
-                        .slow_screen_cap(screen_pull)
-                        .unwrap_or_else(|| 1200.0_f32.max((self.pace * 1.15).min(1800.0)) * s);
-                    let rate = 10.5 * rate_scale.max(0.25);
-                    let desired_screen_speed = (screen_pull * rate).min(max_speed) * launch;
-                    let step_screen = (desired_screen_speed * dt).min(screen_pull);
-                    let step_ground = step_screen * (dist / screen_dist);
-                    self.at += gap.normalize_or_zero() * step_ground;
-                    if screen_pull - step_screen <= 8.0 {
-                        self.catch_up = false;
-                    }
-                }
-            } else if self.dash > 0.0 {
-                let speed = (self.dash * s) * dist / screen_dist.max(1.0);
-                let step = (speed * dt).min(pull * (1.0 - (-44.0 * s * dt).exp()));
-                self.at += gap.normalize_or_zero() * step;
-                if pull - step < 4.0 {
-                    self.dash = 0.0;
-                }
             } else {
-                let rate = (if self.dragging { 44.0 } else { 32.0 }) * rate_scale;
-                let mut pull_step = gap.normalize_or_zero() * pull * (1.0 - (-rate * dt).exp());
-                if let Some(cap_per_sec) = self.slow_screen_cap(screen_lag) {
-                    // Let slower speed presets visibly walk/trot after cursor sweeps without snapping.
-                    let cap = (if self.dragging { cap_per_sec * 1.25 } else { cap_per_sec }) * dt;
-                    let screen_len = to_screen(pull_step, 0.0).length();
-                    if screen_len > cap {
-                        pull_step *= cap / screen_len;
-                    }
+                let step = self.pursuit_step(screen_lag, wrap(gap.to_angle() - self.heading), dt);
+                if screen_lag > 0.0 {
+                    self.at += gap * (step / screen_dist);
                 }
-                self.at += pull_step;
-                let orbit_weight = if s < 0.999 { 1.0 - smooth(8.0, 24.0, screen_lag) } else { 1.0 };
+                // Local stance adjustments must not drag a distant pet toward the cursor.
+                let orbit_weight = 1.0 - smooth(8.0, 24.0, screen_lag);
                 if orbit_weight > 0.001 {
-                    let orbit = stopped || calling || (self.pace < 130.0 && self.yaw_rate.abs() > 0.8 && self.still < 0.05);
+                    let orbit =
+                        stopped || calling || (self.pace < 130.0 && self.yaw_rate.abs() > 0.8 && self.still < 0.05);
                     let angle = if orbit { self.heading } else { self.way };
                     let mut residual = target - self.at - dir(angle) * reach;
+                    // A grounded pet below the top must not back out of the edge
+                    // zone while it is still facing up. Match edge_target's offset.
+                    if self.edge.side == Some(EdgeSide::Ceiling) {
+                        residual.y = target.y - self.at.y - reach * edge::TOP_REACH;
+                    }
                     // A little clearance for the pointer during a fast horizontal pivot.
                     if !orbit && self.way.sin().abs() < 0.25 && self.turn_side != 0.0 {
                         residual.y -= self.heading.sin().max(0.0) * 13.0;
                     }
-                    let orbit_scale = if s >= 1.0 { s } else { s.max(0.5) };
-                    let limit = if stopped || calling { 225.0 } else { mix(165.0, 28.0, smooth(80.0, 360.0, self.pace)) }
-                        * orbit_scale;
+                    let orbit_scale = s.max(0.5);
+                    let limit =
+                        if stopped || calling { 225.0 } else { mix(165.0, 28.0, smooth(80.0, 360.0, self.pace)) }
+                            * orbit_scale;
                     let shift = residual * (1.0 - (-14.0 * orbit_scale * dt).exp()) * orbit_weight;
                     self.at += shift.clamp_length_max(limit * dt);
                 }
             }
         }
-        if !resting && !self.stays() && self.dash == 0.0 && !self.catch_up && !chasing && self.follow_speed >= 0.999 {
-            // Keep normal walking and the pet's chosen stand-off intact.
-            // Compress extra screen-space lag for standard/fast presets; slower presets
-            // intentionally trail behind and jog over smoothly instead of rubber-banding.
-            let s = self.follow_speed;
-            let offset = self.pointer - self.at;
-            let distance = offset.length();
-            if distance > reach {
-                let slack = 8.0 / (s * s * s);
-                let screen = to_screen(offset, 0.0).length();
-                let lag = screen * (1.0 - reach / distance);
-                if lag > slack {
-                    let excess = lag - slack;
-                    let allowed = slack + slack * (excess / lag);
-                    self.at += offset * ((lag - allowed) / screen);
-                }
-            }
-        }
+        // Before the speed is known, or it would walk on the spot against a wall.
+        self.clamp_ground_to_edges();
         let instant = (self.at - before) / dt.max(0.0001);
         self.vel = self.vel.lerp(instant.clamp_length_max(MAX_SPEED), 1.0 - (-24.0 * dt).exp());
         self.vel_lag.step(self.vel, 300.0, 17.0, dt);

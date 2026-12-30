@@ -1,7 +1,7 @@
 // 1:1 WebGL2 (GLSL ES 3.00) port of src/figure.wgsl.
-// Reads the exact 15,936-byte Scene struct packed by cat-cursor-wasm.
+// Reads the exact 16,224-byte Scene struct packed by cat-cursor-wasm.
 
-export const SCENE_BYTE_LENGTH = 15936;
+export const SCENE_BYTE_LENGTH = 16224;
 
 const SCENE_HEADER = `#version 300 es
 precision highp float;
@@ -33,8 +33,10 @@ layout(std140) uniform SceneBlock {
   vec4 pads[4];
   vec4 group_blend[12];
   vec4 group_crease[12];
-  Prim prims[80];
-  Stroke strokes[176];
+  vec4 look;
+  vec4 shade;
+  Prim prims[96];
+  Stroke strokes[168];
 } scene;`;
 
 export const FIGURE_VERTEX_SHADER = `${SCENE_HEADER}
@@ -77,6 +79,8 @@ const uint TINTED = 1u;
 const uint EXTRAS = 2u;
 
 const uint EXTRA = 1024u;
+const uint FAR = 65536u;
+const uint PART_SKULL = 1u;
 const uint ON_SKULL = 65536u;
 const uint ON_BODY = 131072u;
 
@@ -141,6 +145,59 @@ float rounded_triangle(vec2 p, vec2 p0, vec2 p1, vec2 p2, float r) {
   return -sqrt(d.x) * sign(d.y) - r;
 }
 
+// The distance to a capsule with its tufts, where d is the distance without them.
+float tufted(vec2 p, Prim pr, float d) {
+  if (pr.c.x <= 0.0 || d > 5.0 || d < -5.0) {
+    return d;
+  }
+  // On top of the length: 8 if the fur goes on past the start, 16 past the end,
+  // or 32 if there are points around the start only.
+  float joints = floor(pr.c.x / 8.0);
+  float most = pr.c.x - joints * 8.0;
+  vec2 ab = pr.b.xy - pr.a.xy;
+  float len = max(length(ab), 1.0e-3);
+  vec2 v = p - pr.a.xy;
+  float aside = (v.x * ab.y - v.y * ab.x) / len;
+  float along = dot(v, ab) / len;
+  if (joints == 4.0) {
+    // The top of a sock is flat, with a few points across it.
+    float side = aside / max(pr.a.w, 0.5) * 2.0 + 0.5;
+    float up = most * (1.0 - 2.0 * abs(side - floor(side) - 0.5));
+    float top = (-along - up) / sqrt(1.0 + 16.0 * most * most / max(pr.a.w * pr.a.w, 0.25));
+    float flat_top = (along < 0.5 * len ? max(abs(aside) - mix(pr.a.w, pr.b.w, clamp(along / len, 0.0, 1.0)), top) : d);
+    // Not where it is seen from its end.
+    return mix(d, flat_top, smoothstep(0.4, 1.0, len / max(pr.a.w, 0.5)));
+  }
+  // Where on the bone it comes from: the sides of a cone lean.
+  float lean = asin(clamp((pr.a.w - pr.b.w) / len, -0.95, 0.95));
+  float base = along - abs(aside) * tan(lean);
+  float t = clamp(base / len, 0.0, 1.0);
+  float r = mix(pr.a.w, pr.b.w, t);
+  // Around the ends they go on at the same pace as along the sides.
+  float at = pr.c.y + t * pr.c.z;
+  float fade = min(r / 6.0, 1.0);
+  if (base < 0.0) {
+    float around = atan(-along, abs(aside)) + lean;
+    at -= around * r / scene.look.w * sign(pr.c.z);
+    fade *= (joints == 1.0 || joints == 3.0 ? 1.0 - smoothstep(0.1, 0.5, around) : 1.0);
+  } else if (base > len) {
+    float around = atan(along - len, abs(aside)) - lean;
+    at += around * r / scene.look.w * sign(pr.c.z);
+    fade *= (joints == 2.0 || joints == 3.0 ? 1.0 - smoothstep(0.1, 0.5, around) : 1.0);
+  }
+  at -= max(d, 0.0) * 0.16;
+  float n = floor(at);
+  float f = at - n;
+  float chance = fract(sin((n + (aside > 0.0 ? 31.0 : 0.0)) * 12.9898) * 43758.547);
+  float high = most * smoothstep(0.12, 0.4, chance) * (0.55 + 0.45 * chance) * fade;
+  float rise = (f < 0.76 ? pow(f / 0.76, 1.7) : (1.0 - f) / 0.24);
+  float steep = high * (f < 0.76 ? 1.7 / 0.76 * pow(f / 0.76, 0.7) : 1.0 / 0.24) / scene.look.w;
+  // Less where they are steep, to be a distance again, but only close by: it would
+  // jump from tuft to tuft, and show where solids melt together.
+  float over = d - high * rise;
+  return over * mix(1.0 / sqrt(1.0 + steep * steep), 1.0, smoothstep(0.4, 2.0, abs(over)));
+}
+
 float prim_sdf(vec2 p, Prim pr) {
   uint tag = uint(pr.c.w + 0.5);
   uint kind = (tag >> 4u) & 3u;
@@ -151,7 +208,7 @@ float prim_sdf(vec2 p, Prim pr) {
     if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y) {
       return 1.0e4;
     }
-    return uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w).x;
+    return tufted(p, pr, uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w).x);
   }
   if (kind == PRIM_ELLIP) {
     vec2 d = p - pr.a.xy;
@@ -181,16 +238,21 @@ float prim_depth(vec2 p, Prim pr, float soft) {
   uint tag = uint(pr.c.w + 0.5);
   uint kind = (tag >> 4u) & 3u;
   if (kind == PRIM_CAPSULE) {
-    float rmax = max(pr.a.w, pr.b.w) + soft;
+    float rmax = max(pr.a.w, pr.b.w) + soft + scene.look.y;
     vec2 lo = min(pr.a.xy, pr.b.xy) - rmax;
     vec2 hi = max(pr.a.xy, pr.b.xy) + rmax;
     if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y) {
       return -1.0e5;
     }
     vec2 res = uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w);
-    if (res.x < soft) {
+    if (tufted(p, pr, res.x) < soft) {
       vec4 c = mix(pr.a, pr.b, res.y);
       float away = length(p - c.xy);
+      if (pr.c.x >= 32.0) {
+        vec2 ab = pr.b.xy - pr.a.xy;
+        float side = abs((p.x - pr.a.x) * ab.y - (p.y - pr.a.y) * ab.x) / max(length(ab), 1.0e-3);
+        away = mix(away, side, smoothstep(0.4, 1.0, length(ab) / max(pr.a.w, 0.5)));
+      }
       return c.z + sqrt(max(c.w * c.w - away * away, 0.0));
     }
     return -1.0e5;
@@ -234,23 +296,140 @@ float prim_depth(vec2 p, Prim pr, float soft) {
   return -1.0e5;
 }
 
-float hq_depth(vec2 p, uint exclude_mask, int count) {
+// The way the front of a primitive faces, and about how round it is there.
+vec4 prim_normal(vec2 p, Prim pr) {
+  uint kind = (uint(pr.c.w + 0.5) >> 4u) & 3u;
+  if (kind == PRIM_CAPSULE) {
+    vec2 to = uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w);
+    vec4 c = mix(pr.a, pr.b, to.y);
+    float r = max(c.w, 0.5);
+    vec2 way_out = (p - c.xy) / r;
+    way_out /= max(length(way_out), 1.0);
+    return vec4(way_out, sqrt(max(1.0 - dot(way_out, way_out), 0.0)), r);
+  }
+  if (kind == PRIM_ELLIP) {
+    vec2 d = p - pr.a.xy;
+    float q = pr.b.x * d.x * d.x + 2.0 * pr.b.y * d.x * d.y + pr.b.z * d.y * d.y;
+    float dz = (-(pr.c.x * d.x + pr.c.y * d.y) + sqrt(max((1.0 - q) * pr.c.z, 0.0))) * pr.b.w;
+    vec3 n = vec3(
+      (pr.b.x + pr.c.x * pr.c.x * pr.b.w) * d.x + (pr.b.y + pr.c.x * pr.c.y * pr.b.w) * d.y + pr.c.x * dz,
+      (pr.b.y + pr.c.x * pr.c.y * pr.b.w) * d.x + (pr.b.z + pr.c.y * pr.c.y * pr.b.w) * d.y + pr.c.y * dz,
+      pr.c.x * d.x + pr.c.y * d.y + pr.c.z * dz
+    );
+    return vec4(n / max(length(n), 1.0e-6), max(pr.a.w - 14.0, 0.5));
+  }
+  return vec4(0.0, 0.0, 1.0, 8.0);
+}
+
+// How much of p is in the shade.
+float shaded(vec2 p, float unit, int count, float d_head) {
+  vec4 sum = vec4(0.0);
+  float total = 0.0;
+  float top = -1.0e5;
+  uint tag = 0u;
+  bool furry = false;
+  float below = 0.0;
+  float soft = 0.8 / unit + scene.look.y;
+  for (int i = 0; i < 96; i++) {
+    if (i >= count) break;
+    Prim pr = scene.prims[i];
+    uint skull = uint(pr.c.w + 0.5) & (15u | EXTRA);
+    if (skull == PART_SKULL && below == 0.0) {
+      vec2 away = p - pr.a.xy;
+      below = smoothstep(0.5, 0.8, away.y / max(length(away), 1.0e-3));
+    }
+    float z = prim_depth(p, pr, soft);
+    if (z < -1.0e4) {
+      continue;
+    }
+    // The nearest counts most, and those that meet share their shade.
+    float w = exp2(clamp(z, -90.0, 90.0) * 0.8);
+    sum += prim_normal(p, pr) * w;
+    total += w;
+    if (z > top) {
+      top = z;
+      tag = uint(pr.c.w + 0.5);
+      furry = pr.c.x > 0.0 && ((tag >> 4u) & 3u) == PRIM_CAPSULE;
+    }
+  }
+  if (total <= 0.0) {
+    return 0.0;
+  }
+  vec4 n = sum / total;
+  float blur = 0.7 / (unit * max(n.w, 2.0));
+  float lit = dot(normalize(n.xyz + vec3(0.0, 0.0, 1.0e-4)), vec3(-0.36, -0.76, 0.54));
+  float start = scene.look.z;
+  // The light comes down in points between the tufts.
+  float tuft = 0.0;
+  if (furry) {
+    float at = dot(p, vec2(0.9, -0.43)) / scene.look.w + 0.35 * sin(p.x * 0.21);
+    float n = floor(at);
+    float f = at - n;
+    tuft = (f < 0.6 ? f / 0.6 : (1.0 - f) / 0.4) * (0.45 + 0.55 * fract(sin(n * 78.233) * 43758.547));
+  }
+  float dark = 1.0 - smoothstep(start - blur, start + blur, lit + tuft * 0.2);
+  uint part = tag & 15u;
+  if (part != PART_SKULL && part != 2u && part != 3u && part != 9u && below > 0.0) {
+    // Farther in, the head is behind what is here.
+    float thrown = clamp(0.5 - (d_head - (4.4 - tuft * 2.6) * below) * unit, 0.0, 1.0);
+    dark = max(dark, thrown * smoothstep(-2.4, -1.0, d_head));
+  }
+  return max(dark, ((tag & FAR) != 0u ? 1.0 : 0.0));
+}
+
+// How much of p the ink lines around the pet's own solids cover.
+float outlines(vec2 p, float unit, int count, float half_w) {
+  float ink = 0.0;
+  for (int i = 0; i < 96; i++) {
+    if (i >= count) break;
+    Prim pr = scene.prims[i];
+    uint line = (uint(pr.c.w + 0.5) >> 11u) & 31u;
+    if (line == 0u) {
+      continue;
+    }
+    float d = prim_sdf(p, pr);
+    if (abs(d) * unit > half_w * unit + 0.5) {
+      continue;
+    }
+    float z = prim_depth(p, pr, half_w + 1.0 / unit);
+    float alpha = clamp(0.5 + (half_w - abs(d)) * unit, 0.0, 1.0);
+    for (int j = 0; j < 96; j++) {
+      if (j >= count) break;
+      if (j == i) {
+        continue;
+      }
+      Prim other = scene.prims[j];
+      if (((uint(other.c.w + 0.5) >> 11u) & 31u) == line) {
+        alpha = min(alpha, clamp(0.5 + (prim_sdf(p, other) + half_w) * unit, 0.0, 1.0));
+      } else if (prim_depth(p, other, 0.0) > z + 2.2) {
+        alpha = 0.0;
+      }
+      if (alpha <= 0.0) {
+        break;
+      }
+    }
+    ink = max(ink, alpha);
+  }
+  return ink;
+}
+
+float hq_depth(vec2 p, uint exclude_mask, int count, float soft) {
   float best = -1.0e5;
-  for (int i = 0; i < 80; i++) {
+  for (int i = 0; i < 96; i++) {
     if (i >= count) break;
     Prim pr = scene.prims[i];
     uint pid = uint(pr.c.w + 0.5) & 15u;
     if (((1u << pid) & exclude_mask) != 0u) {
       continue;
     }
-    best = max(best, prim_depth(p, pr, 0.0));
+    best = max(best, prim_depth(p, pr, soft));
   }
   return best;
 }
 
 float extra_cover(vec2 p, float z, float unit, int count) {
   float cover = 0.0;
-  for (int i = 0; i < 80; i++) {
+  for (int i = 0; i < 96; i++) {
     if (i >= count) break;
     Prim pr = scene.prims[i];
     if ((uint(pr.c.w + 0.5) & EXTRA) != 0u && prim_depth(p, pr, 0.6 / unit) > z) {
@@ -267,7 +446,7 @@ vec3 tint(vec2 p, float unit, int count) {
     dist[g] = 1.0e4;
     depth[g] = -1.0e5;
   }
-  for (int i = 0; i < 80; i++) {
+  for (int i = 0; i < 96; i++) {
     if (i >= count) break;
     Prim pr = scene.prims[i];
     int g = int((uint(pr.c.w + 0.5) >> 6u) & 15u);
@@ -400,6 +579,15 @@ vec2 stroke_shape(vec2 p, Stroke s) {
     if (s.more.x == RING) {
       return vec2(abs(sd) - s.a.w, z);
     }
+    if (s.a.w > 0.0) {
+      // A lid hangs over it: nothing above a line through it shows.
+      float steep = floor(s.a.w / 4.0);
+      float at = (s.a.w - steep * 4.0 - 1.0) * 3.0 - 3.0;
+      float lean = steep / 64.0 - 2.0;
+      vec2 up = vec2(-lean, 1.0);
+      vec2 away = vec2(up.x * s.b.w - up.y * s.b.y, up.y * s.b.x - up.x * s.b.z) / det;
+      sd = max(sd, (q.y - lean * q.x - at) / max(length(away), 1.0e-3));
+    }
     return vec2(sd, z);
   }
   if (s.more.x == STAR) {
@@ -440,7 +628,7 @@ void main() {
       d_grp[g] = 1.0e4;
     }
 
-    for (int i = 0; i < 80; i++) {
+    for (int i = 0; i < 96; i++) {
       if (i >= prim_count) break;
       Prim pr = scene.prims[i];
       float d = prim_sdf(p, pr);
@@ -498,11 +686,16 @@ void main() {
       }
     }
 
+    float ink = scene.look.x;
+
     out_col.a = ground_shadow(p);
 
     float rim = scene.fur.w;
-    out_col = blend_over(out_col, vec3(0.0), 0.09 * (1.0 - smoothstep(rim + 0.5, rim + 6.4, d_out)));
+    out_col = blend_over(out_col, vec3(0.0), 0.09 * min(rim, 1.0) * (1.0 - smoothstep(rim + 0.5, rim + 6.4, d_out)));
     out_col = blend_over(out_col, STICKER_COLOR, clamp(0.5 - (d_out - rim) * unit, 0.0, 1.0));
+    if (ink > 0.0) {
+      out_col = blend_over(out_col, scene.line.rgb, clamp(0.5 - (d_fur - ink) * unit, 0.0, 1.0));
+    }
 
     float inside = clamp(0.5 - d_fur * unit, 0.0, 1.0);
     if (inside > 0.0) {
@@ -511,14 +704,14 @@ void main() {
         color = tint(p, unit, prim_count);
       }
 
-      for (int i = 0; i < 176; i++) {
+      for (int i = 0; i < 168; i++) {
         if (i >= marks) break;
         Stroke s = scene.strokes[i];
         uint mask = uint(s.more.w + 0.5);
         if (s.more.x == LEAF || mask >= ON_SKULL) {
           vec2 to = stroke_shape(p, s);
           if (to.x * unit < 0.6) {
-            float occl = hq_depth(p, mask, prim_count);
+            float occl = hq_depth(p, mask, prim_count, 0.0);
             if (to.y + 1.8 > occl) {
               float alpha = clamp(0.5 - to.x * unit, 0.0, 1.0) * s.color.a;
               if ((mask & ON_SKULL) != 0u) {
@@ -535,9 +728,14 @@ void main() {
         }
       }
 
-      float inner_mask = smoothstep(0.9, 2.7, -d_fur);
+      if (scene.shade.w > 0.5) {
+        color *= mix(vec3(1.0), scene.shade.rgb, shaded(p, unit, prim_count, d_he));
+      }
+
+      // Without an ink line around the pet these would end in nothing at its edge.
+      float inner_mask = ink > 0.0 ? 1.0 : smoothstep(0.9, 2.7, -d_fur);
       if (inner_mask > 0.02) {
-        float stroke_half = 0.66;
+        float stroke_half = ink > 0.0 ? ink * 0.8 : 0.66;
         for (int g = 0; g < 12; g++) {
           vec4 gc = scene.group_crease[g];
           if (gc.x <= 0.005) continue;
@@ -554,9 +752,9 @@ void main() {
           if (tip_fade <= 0.02) continue;
           vec2 n = safe_norm(grads[g]);
           uint bit = 1u << uint(g);
-          float z_self = hq_depth(p - n * 0.5, ~bit, prim_count);
+          float z_self = hq_depth(p - n * 0.5, ~bit, prim_count, scene.look.y);
           uint other_mask = uint(gc.w + 0.5);
-          float z_other = hq_depth(p + n * 0.8, other_mask, prim_count);
+          float z_other = hq_depth(p + n * 0.8, other_mask, prim_count, 0.0);
           float edge_step = smoothstep(gc.y, gc.z, z_self - z_other);
           if (edge_step > 0.05 && z_other > -1.0e4) {
             float la = clamp(0.5 + (stroke_half - abs(dg)) * unit, 0.0, 1.0);
@@ -565,7 +763,12 @@ void main() {
         }
       }
 
-      for (int i = 0; i < 176; i++) {
+      if (extras) {
+        float half_w = ink > 0.0 ? ink * 0.8 : 0.6;
+        color = mix(color, scene.line.rgb, outlines(p, unit, prim_count, half_w));
+      }
+
+      for (int i = 0; i < 168; i++) {
         if (i >= marks) break;
         Stroke s = scene.strokes[i];
         uint mask = uint(s.more.w + 0.5);
@@ -574,7 +777,7 @@ void main() {
           if (to.x * unit < 0.6) {
             bool visible = true;
             if (mask != 0u) {
-              float occl = hq_depth(p, mask, prim_count);
+              float occl = hq_depth(p, mask, prim_count, 0.0);
               visible = to.y + 1.6 > occl;
             }
             if (visible) {
@@ -588,11 +791,14 @@ void main() {
         }
       }
 
+      if (ink > 0.0) {
+        color = mix(color, scene.line.rgb, clamp(0.5 + (d_fur + ink) * unit, 0.0, 1.0));
+      }
       out_col = blend_over(out_col, color, inside);
     }
   }
 
-  for (int i = 0; i < 176; i++) {
+  for (int i = 0; i < 168; i++) {
     int idx = marks + i;
     if (idx >= all_strokes) break;
     Stroke s = scene.strokes[idx];

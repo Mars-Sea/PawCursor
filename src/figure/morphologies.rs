@@ -327,6 +327,8 @@ impl Figure {
             fig.configure_beak_group(ball_fade);
         }
 
+        fig.dress(rig);
+
         // 8. Surface marks (belly patch, painted marks, face).
         fig.belly_patch(rig, &trunk, 0.45, vec2(12.5 * shape.belly, 14.0 * shape.belly));
         fig.painted(&rig.marks, &head, Some(&trunk));
@@ -469,6 +471,8 @@ impl Figure {
             fig.configure_beak_group(ball_fade);
         }
 
+        fig.dress(rig);
+
         // 8. Surface marks & face (if beak is present, skip mammal mouth when speaking so beak opens cleanly!).
         fig.belly_patch(rig, &trunk, 0.65, vec2(12.5 * shape.belly, 11.5 * shape.belly));
         fig.painted(&rig.marks, &head, Some(&trunk));
@@ -606,6 +610,8 @@ impl Figure {
         if rig.beak_style() != BeakStyle::None {
             fig.configure_beak_group(ball_fade);
         }
+
+        fig.dress(rig);
 
         // 7. Glossy highlight / painted marks / cute face on the front of the blob dome!
         let trunk = Trunk {

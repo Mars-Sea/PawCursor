@@ -3,8 +3,9 @@ struct Prim {
     a: vec4f,
     // Capsule: (bx, by, bz, rb); Ellip: (mxx, mxy, myy, inv_pzz); Tri: (p1x, p1y, p1z, 0).
     b: vec4f,
-    // Capsule: (0, 0, 0, meta); Ellip: (pxz, pyz, pzz, meta); Tri: (tipx, tipy, tipz, meta).
-    // meta = part_id + kind * 16 + color_group * 64, + 1024 if it is not of the built-in skeleton.
+    // Capsule: (tufts, first, count, meta); Ellip: (pxz, pyz, pzz, meta); Tri: (tipx, tipy, tipz, meta).
+    // meta = part_id + kind * 16 + color_group * 64, + 1024 if it is not of the built-in skeleton,
+    // + outline * 2048, + 65536 if it is a limb in the shade.
     c: vec4f,
 }
 
@@ -39,8 +40,12 @@ struct Scene {
     group_blend: array<vec4f, 12>,
     // Per-group inner crease parameters: (strength, z_min, z_max, other_exclude_mask).
     group_crease: array<vec4f, 12>,
-    prims: array<Prim, 80>,
-    strokes: array<Stroke, 176>,
+    // (ink_half_width, longest_tuft, shade_threshold, tuft_spacing).
+    look: vec4f,
+    // (what the shade multiplies colors by, 1 if there is any).
+    shade: vec4f,
+    prims: array<Prim, 96>,
+    strokes: array<Stroke, 168>,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 
@@ -67,6 +72,7 @@ const EXTRAS: u32 = 2u;
 
 // In the tag of a primitive, and in the masks of the marks that are kept on a part.
 const EXTRA: u32 = 1024u;
+const FAR: u32 = 65536u;
 const ON_SKULL: u32 = 65536u;
 const ON_BODY: u32 = 131072u;
 
@@ -145,6 +151,59 @@ fn rounded_triangle(p: vec2f, p0: vec2f, p1: vec2f, p2: vec2f, r: f32) -> f32 {
     return -sqrt(d.x) * sign(d.y) - r;
 }
 
+// The distance to a capsule with its tufts, where `d` is the distance without them.
+fn tufted(p: vec2f, pr: Prim, d: f32) -> f32 {
+    if (pr.c.x <= 0.0 || d > 5.0 || d < -5.0) {
+        return d;
+    }
+    // On top of the length: 8 if the fur goes on past the start, 16 past the end,
+    // or 32 if there are points around the start only.
+    let joints = floor(pr.c.x / 8.0);
+    let most = pr.c.x - joints * 8.0;
+    let ab = pr.b.xy - pr.a.xy;
+    let long = max(length(ab), 1.0e-3);
+    let v = p - pr.a.xy;
+    let aside = (v.x * ab.y - v.y * ab.x) / long;
+    let along = dot(v, ab) / long;
+    if (joints == 4.0) {
+        // The top of a sock is flat, with a few points across it.
+        let side = aside / max(pr.a.w, 0.5) * 2.0 + 0.5;
+        let up = most * (1.0 - 2.0 * abs(side - floor(side) - 0.5));
+        let top = (-along - up) / sqrt(1.0 + 16.0 * most * most / max(pr.a.w * pr.a.w, 0.25));
+        let flat_top = select(d, max(abs(aside) - mix(pr.a.w, pr.b.w, clamp(along / long, 0.0, 1.0)), top), along < 0.5 * long);
+        // Not where it is seen from its end.
+        return mix(d, flat_top, smoothstep(0.4, 1.0, long / max(pr.a.w, 0.5)));
+    }
+    // Where on the bone it comes from: the sides of a cone lean.
+    let lean = asin(clamp((pr.a.w - pr.b.w) / long, -0.95, 0.95));
+    let base = along - abs(aside) * tan(lean);
+    let t = clamp(base / long, 0.0, 1.0);
+    let r = mix(pr.a.w, pr.b.w, t);
+    // Around the ends they go on at the same pace as along the sides.
+    var at = pr.c.y + t * pr.c.z;
+    var fade = min(r / 6.0, 1.0);
+    if (base < 0.0) {
+        let around = atan2(-along, abs(aside)) + lean;
+        at -= around * r / scene.look.w * sign(pr.c.z);
+        fade *= select(1.0, 1.0 - smoothstep(0.1, 0.5, around), joints == 1.0 || joints == 3.0);
+    } else if (base > long) {
+        let around = atan2(along - long, abs(aside)) - lean;
+        at += around * r / scene.look.w * sign(pr.c.z);
+        fade *= select(1.0, 1.0 - smoothstep(0.1, 0.5, around), joints == 2.0 || joints == 3.0);
+    }
+    at -= max(d, 0.0) * 0.16;
+    let n = floor(at);
+    let f = at - n;
+    let chance = fract(sin((n + select(0.0, 31.0, aside > 0.0)) * 12.9898) * 43758.547);
+    let high = most * smoothstep(0.12, 0.4, chance) * (0.55 + 0.45 * chance) * fade;
+    let rise = select((1.0 - f) / 0.24, pow(f / 0.76, 1.7), f < 0.76);
+    let steep = high * select(1.0 / 0.24, 1.7 / 0.76 * pow(f / 0.76, 0.7), f < 0.76) / scene.look.w;
+    // Less where they are steep, to be a distance again, but only close by: it would
+    // jump from tuft to tuft, and show where solids melt together.
+    let over = d - high * rise;
+    return over * mix(1.0 / sqrt(1.0 + steep * steep), 1.0, smoothstep(0.4, 2.0, abs(over)));
+}
+
 fn prim_sdf(p: vec2f, pr: Prim) -> f32 {
     let tag = u32(pr.c.w + 0.5);
     let kind = (tag >> 4u) & 3u;
@@ -155,7 +214,8 @@ fn prim_sdf(p: vec2f, pr: Prim) -> f32 {
         if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y) {
             return 1.0e4;
         }
-        return uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w).x;
+        let to = uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w);
+        return tufted(p, pr, to.x);
     }
     if (kind == PRIM_ELLIP) {
         let d = p - pr.a.xy;
@@ -186,16 +246,21 @@ fn prim_depth(p: vec2f, pr: Prim, soft: f32) -> f32 {
     let tag = u32(pr.c.w + 0.5);
     let kind = (tag >> 4u) & 3u;
     if (kind == PRIM_CAPSULE) {
-        let rmax = max(pr.a.w, pr.b.w) + soft;
+        let rmax = max(pr.a.w, pr.b.w) + soft + scene.look.y;
         let lo = min(pr.a.xy, pr.b.xy) - rmax;
         let hi = max(pr.a.xy, pr.b.xy) + rmax;
         if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y) {
             return -1.0e5;
         }
         let res = uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w);
-        if (res.x < soft) {
+        if (tufted(p, pr, res.x) < soft) {
             let c = mix(pr.a, pr.b, res.y);
-            let away = length(p - c.xy);
+            var away = length(p - c.xy);
+            if (pr.c.x >= 32.0) {
+                let ab = pr.b.xy - pr.a.xy;
+                let side = abs((p.x - pr.a.x) * ab.y - (p.y - pr.a.y) * ab.x) / max(length(ab), 1.0e-3);
+                away = mix(away, side, smoothstep(0.4, 1.0, length(ab) / max(pr.a.w, 0.5)));
+            }
             return c.z + sqrt(max(c.w * c.w - away * away, 0.0));
         }
         return -1.0e5;
@@ -241,7 +306,122 @@ fn prim_depth(p: vec2f, pr: Prim, soft: f32) -> f32 {
     return -1.0e5;
 }
 
-fn hq_depth(p: vec2f, exclude_mask: u32, count: i32) -> f32 {
+// The way the front of a primitive faces, and about how round it is there.
+fn prim_normal(p: vec2f, pr: Prim) -> vec4f {
+    let kind = (u32(pr.c.w + 0.5) >> 4u) & 3u;
+    if (kind == PRIM_CAPSULE) {
+        let to = uneven_capsule(p, pr.a.xy, pr.b.xy, pr.a.w, pr.b.w);
+        let c = mix(pr.a, pr.b, to.y);
+        let r = max(c.w, 0.5);
+        var out = (p - c.xy) / r;
+        out /= max(length(out), 1.0);
+        return vec4f(out, sqrt(max(1.0 - dot(out, out), 0.0)), r);
+    }
+    if (kind == PRIM_ELLIP) {
+        let d = p - pr.a.xy;
+        let q = pr.b.x * d.x * d.x + 2.0 * pr.b.y * d.x * d.y + pr.b.z * d.y * d.y;
+        let dz = (-(pr.c.x * d.x + pr.c.y * d.y) + sqrt(max((1.0 - q) * pr.c.z, 0.0))) * pr.b.w;
+        let n = vec3f(
+            (pr.b.x + pr.c.x * pr.c.x * pr.b.w) * d.x + (pr.b.y + pr.c.x * pr.c.y * pr.b.w) * d.y + pr.c.x * dz,
+            (pr.b.y + pr.c.x * pr.c.y * pr.b.w) * d.x + (pr.b.z + pr.c.y * pr.c.y * pr.b.w) * d.y + pr.c.y * dz,
+            pr.c.x * d.x + pr.c.y * d.y + pr.c.z * dz,
+        );
+        return vec4f(n / max(length(n), 1.0e-6), max(pr.a.w - 14.0, 0.5));
+    }
+    return vec4f(0.0, 0.0, 1.0, 8.0);
+}
+
+// How much of `p` is in the shade: what faces away from the light, what is
+// right below the head, and the limbs behind the body.
+fn shaded(p: vec2f, unit: f32, count: i32, d_head: f32) -> f32 {
+    var sum = vec4f(0.0);
+    var total = 0.0;
+    var top = -1.0e5;
+    var tag = 0u;
+    var furry = false;
+    var below = 0.0;
+    let soft = 0.8 / unit + scene.look.y;
+    for (var i = 0; i < count; i++) {
+        let pr = scene.prims[i];
+        let skull = u32(pr.c.w + 0.5) & (15u | EXTRA);
+        if (skull == PART_SKULL && below == 0.0) {
+            let away = p - pr.a.xy;
+            below = smoothstep(0.5, 0.8, away.y / max(length(away), 1.0e-3));
+        }
+        let z = prim_depth(p, pr, soft);
+        if (z < -1.0e4) {
+            continue;
+        }
+        // The nearest counts most, and those that meet share their shade.
+        let w = exp2(clamp(z, -90.0, 90.0) * 0.8);
+        sum += prim_normal(p, pr) * w;
+        total += w;
+        if (z > top) {
+            top = z;
+            tag = u32(pr.c.w + 0.5);
+            furry = pr.c.x > 0.0 && ((tag >> 4u) & 3u) == PRIM_CAPSULE;
+        }
+    }
+    if (total <= 0.0) {
+        return 0.0;
+    }
+    let n = sum / total;
+    let blur = 0.7 / (unit * max(n.w, 2.0));
+    let lit = dot(normalize(n.xyz + vec3f(0.0, 0.0, 1.0e-4)), vec3f(-0.36, -0.76, 0.54));
+    let start = scene.look.z;
+    // The light comes down in points between the tufts.
+    var tuft = 0.0;
+    if (furry) {
+        let at = dot(p, vec2f(0.9, -0.43)) / scene.look.w + 0.35 * sin(p.x * 0.21);
+        let n = floor(at);
+        let f = at - n;
+        tuft = select((1.0 - f) / 0.4, f / 0.6, f < 0.6) * (0.45 + 0.55 * fract(sin(n * 78.233) * 43758.547));
+    }
+    var dark = 1.0 - smoothstep(start - blur, start + blur, lit + tuft * 0.2);
+    let part = tag & 15u;
+    if (part != PART_SKULL && part != 2u && part != 3u && part != 9u && below > 0.0) {
+        // Farther in, the head is behind what is here.
+        let thrown = clamp(0.5 - (d_head - (4.4 - tuft * 2.6) * below) * unit, 0.0, 1.0);
+        dark = max(dark, thrown * smoothstep(-2.4, -1.0, d_head));
+    }
+    return max(dark, select(0.0, 1.0, (tag & FAR) != 0u));
+}
+
+// How much of `p` the ink lines around the pet's own solids cover.
+fn outlines(p: vec2f, unit: f32, count: i32, half_w: f32) -> f32 {
+    var ink = 0.0;
+    for (var i = 0; i < count; i++) {
+        let pr = scene.prims[i];
+        let line = (u32(pr.c.w + 0.5) >> 11u) & 31u;
+        if (line == 0u) {
+            continue;
+        }
+        let d = prim_sdf(p, pr);
+        if (abs(d) * unit > half_w * unit + 0.5) {
+            continue;
+        }
+        let z = prim_depth(p, pr, half_w + 1.0 / unit);
+        var alpha = clamp(0.5 + (half_w - abs(d)) * unit, 0.0, 1.0);
+        for (var j = 0; j < count; j++) {
+            if (j == i) {
+                continue;
+            }
+            let other = scene.prims[j];
+            if (((u32(other.c.w + 0.5) >> 11u) & 31u) == line) {
+                alpha = min(alpha, clamp(0.5 + (prim_sdf(p, other) + half_w) * unit, 0.0, 1.0));
+            } else if (prim_depth(p, other, 0.0) > z + 2.2) {
+                alpha = 0.0;
+            }
+            if (alpha <= 0.0) {
+                break;
+            }
+        }
+        ink = max(ink, alpha);
+    }
+    return ink;
+}
+
+fn hq_depth(p: vec2f, exclude_mask: u32, count: i32, soft: f32) -> f32 {
     var best = -1.0e5;
     for (var i = 0; i < count; i++) {
         let pr = scene.prims[i];
@@ -249,7 +429,7 @@ fn hq_depth(p: vec2f, exclude_mask: u32, count: i32) -> f32 {
         if (((1u << pid) & exclude_mask) != 0u) {
             continue;
         }
-        best = max(best, prim_depth(p, pr, 0.0));
+        best = max(best, prim_depth(p, pr, soft));
     }
     return best;
 }
@@ -400,10 +580,19 @@ fn shape(p: vec2f, s: Stroke) -> vec2f {
         let q = vec2f(v.x * s.b.w - v.y * s.b.z, v.y * s.b.x - v.x * s.b.y) / det;
         let l = length(q);
         let slope = vec2f(q.x * s.b.w - q.y * s.b.y, q.y * s.b.x - q.x * s.b.z) / (det * max(l, 1.0e-3));
-        let sd = (l - 1.0) / max(length(slope), 1.0e-3);
+        var sd = (l - 1.0) / max(length(slope), 1.0e-3);
         let z = s.a.z + dot(q, s.more.yz);
         if (s.more.x == RING) {
             return vec2f(abs(sd) - s.a.w, z);
+        }
+        if (s.a.w > 0.0) {
+            // A lid hangs over it: nothing above a line through it shows.
+            let steep = floor(s.a.w / 4.0);
+            let at = (s.a.w - steep * 4.0 - 1.0) * 3.0 - 3.0;
+            let lean = steep / 64.0 - 2.0;
+            let up = vec2f(-lean, 1.0);
+            let away = vec2f(up.x * s.b.w - up.y * s.b.y, up.y * s.b.x - up.x * s.b.z) / det;
+            sd = max(sd, (q.y - lean * q.x - at) / max(length(away), 1.0e-3));
         }
         return vec2f(sd, z);
     }
@@ -509,13 +698,19 @@ fn over(under: vec4f, color: vec3f, alpha: f32) -> vec4f {
             }
         }
 
+        let ink = scene.look.x;
+
         // Soft elliptical ground shadow + paw contact shadows.
         out.a = ground(p);
 
         // Soft drop halo + crisp #F6F6F3 die-cut sticker outline.
         let rim = scene.fur.w;
-        out = over(out, vec3f(0.0), 0.09 * (1.0 - smoothstep(rim + 0.5, rim + 6.4, d_out)));
+        out = over(out, vec3f(0.0), 0.09 * min(rim, 1.0) * (1.0 - smoothstep(rim + 0.5, rim + 6.4, d_out)));
         out = over(out, STICKER_COLOR, clamp(0.5 - (d_out - rim) * unit, 0.0, 1.0));
+
+        if (ink > 0.0) {
+            out = over(out, scene.line.rgb, clamp(0.5 - (d_fur - ink) * unit, 0.0, 1.0));
+        }
 
         // Flat cel-shaded fur + curved leaf stripes + crisp sparse interior creases + eyes!
         let inside = clamp(0.5 - d_fur * unit, 0.0, 1.0);
@@ -532,7 +727,7 @@ fn over(under: vec4f, color: vec3f, alpha: f32) -> vec4f {
                 if (s.more.x == LEAF || mask >= ON_SKULL) {
                     let to = shape(p, s);
                     if (to.x * unit < 0.6) {
-                        let occl = hq_depth(p, mask, prim_count);
+                        let occl = hq_depth(p, mask, prim_count, 0.0);
                         if (to.y + 1.8 > occl) {
                             var alpha = clamp(0.5 - to.x * unit, 0.0, 1.0) * s.color.a;
                             if ((mask & ON_SKULL) != 0u) {
@@ -549,10 +744,15 @@ fn over(under: vec4f, color: vec3f, alpha: f32) -> vec4f {
                 }
             }
 
+            if (scene.shade.w > 0.5) {
+                color *= mix(vec3f(1.0), scene.shade.rgb, shaded(p, unit, prim_count, d_he));
+            }
+
             // Data-driven interior depth-discontinuity creases across all active groups.
-            let inner_mask = smoothstep(0.9, 2.7, -d_fur);
+            // Without an ink line around the pet these would end in nothing at its edge.
+            let inner_mask = select(smoothstep(0.9, 2.7, -d_fur), 1.0, ink > 0.0);
             if (inner_mask > 0.02) {
-                let stroke_half = 0.66;
+                let stroke_half = select(0.66, ink * 0.8, ink > 0.0);
                 for (var g = 0u; g < MAX_GROUPS; g++) {
                     let gc = scene.group_crease[g];
                     if (gc.x <= 0.005) {
@@ -577,15 +777,20 @@ fn over(under: vec4f, color: vec3f, alpha: f32) -> vec4f {
                     }
                     let n = safe_norm(grads[g]);
                     let bit = 1u << g;
-                    let z_self = hq_depth(p - n * 0.5, ~bit, prim_count);
+                    let z_self = hq_depth(p - n * 0.5, ~bit, prim_count, scene.look.y);
                     let other_mask = u32(gc.w + 0.5);
-                    let z_other = hq_depth(p + n * 0.8, other_mask, prim_count);
+                    let z_other = hq_depth(p + n * 0.8, other_mask, prim_count, 0.0);
                     let step = smoothstep(gc.y, gc.z, z_self - z_other);
                     if (step > 0.05 && z_other > -1.0e4) {
                         let la = clamp(0.5 + (stroke_half - abs(dg)) * unit, 0.0, 1.0);
                         color = mix(color, scene.line.rgb, la * step * tip_fade * inner_mask * gc.x);
                     }
                 }
+            }
+
+            if (extras) {
+                let half_w = select(0.6, ink * 0.8, ink > 0.0);
+                color = mix(color, scene.line.rgb, outlines(p, unit, prim_count, half_w));
             }
 
             // Eyes, pupils, catchlights, mouth, fangs, and loading spinner.
@@ -597,7 +802,7 @@ fn over(under: vec4f, color: vec3f, alpha: f32) -> vec4f {
                     if (to.x * unit < 0.6) {
                         var visible = true;
                         if (mask != 0u) {
-                            let occl = hq_depth(p, mask, prim_count);
+                            let occl = hq_depth(p, mask, prim_count, 0.0);
                             visible = to.y + 1.6 > occl;
                         }
                         if (visible) {
@@ -611,6 +816,9 @@ fn over(under: vec4f, color: vec3f, alpha: f32) -> vec4f {
                 }
             }
 
+            if (ink > 0.0) {
+                color = mix(color, scene.line.rgb, clamp(0.5 + (d_fur + ink) * unit, 0.0, 1.0));
+            }
             out = over(out, color, inside);
         }
     }

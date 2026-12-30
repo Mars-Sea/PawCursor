@@ -1,17 +1,23 @@
 //! Puts pets in many poses into one image, to look at without a window.
 
-use crate::cat::{Cat, GROUND_Y, Input, dir};
+use crate::cat::{Cat, GROUND_Y, Input, ScreenBounds, dir};
 use crate::figure::{ANCHOR, Figure, HALF_SIZE};
-use crate::pet::{Manner, Pet, Trigger};
+use crate::pet::{Action, EdgeIdle, EdgeSide, Manner, Pet, Posture, Trigger};
 use crate::render::{Error, Renderer};
 use crate::signals::Shake;
 use crate::volume::{Change, Volume};
 use glam::{Vec2, vec2};
 use std::{f32::consts::PI, fs::File, io, path::Path, sync::Arc};
 
+/// As much of the desktop as a pet at its usual size takes up.
+const LIFE_SIZE: u32 = 112;
+
 const DT: f32 = 1.0 / 120.0;
 /// As light as many a window is, and dark enough to see white fur on.
 const PAPER: u8 = 226;
+/// The screen that the pets at an edge are on, far enough across that they are
+/// only ever at one edge of it at a time.
+const SCREEN: Vec2 = vec2(1000.0, 700.0);
 
 /// An opaque image to put others on.
 pub struct Sheet {
@@ -43,6 +49,30 @@ impl Sheet {
         }
     }
 
+    /// Darkens what is outside of the screen in a square at `x` and `y`, which
+    /// has the screen from `min` to `max` in it.
+    fn frame(&mut self, x: u32, y: u32, side: u32, min: Vec2, max: Vec2) {
+        for v in 0..side {
+            for u in 0..side {
+                let at = vec2(u as f32, v as f32) + 0.5;
+                if at.cmplt(min).any() || at.cmpgt(max).any() {
+                    let i = ((y + v) * self.width + x + u) as usize * 4;
+                    for c in &mut self.pixels[i..i + 3] {
+                        *c = (u32::from(*c) * 3 / 10 + 38) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fills a rectangle with one color.
+    fn fill(&mut self, x: u32, y: u32, width: u32, height: u32, [r, g, b]: [u8; 3]) {
+        for v in y..y + height {
+            let from = (v * self.width + x) as usize * 4;
+            self.pixels[from..from + width as usize * 4].copy_from_slice(&[r, g, b, 255].repeat(width as usize));
+        }
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let height = self.pixels.len() as u32 / 4 / self.width;
         let mut encoder = png::Encoder::new(io::BufWriter::new(File::create(path)?), self.width, height);
@@ -50,6 +80,109 @@ impl Sheet {
         encoder.write_header()?.write_image_data(&self.pixels)?;
         Ok(())
     }
+}
+
+/// The picture somebody drew of a pet, to hold next to it.
+pub struct Design {
+    width: usize,
+    height: usize,
+    pixels: Vec<[u8; 4]>,
+}
+
+impl Design {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e} (it has to be a PNG)", path.display());
+        let mut decoder = png::Decoder::new(io::BufReader::new(File::open(path).map_err(|e| wrong(&e))?));
+        decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+        let mut reader = decoder.read_info().map_err(|e| wrong(&e))?;
+        let mut data = vec![0; reader.output_buffer_size().ok_or_else(|| wrong(&"it is too large"))?];
+        let info = reader.next_frame(&mut data).map_err(|e| wrong(&e))?;
+        let pixels = match info.color_type {
+            png::ColorType::GrayscaleAlpha => {
+                data[..info.buffer_size()].as_chunks::<2>().0.iter().map(|&[v, a]| [v, v, v, a]).collect()
+            }
+            _ => data[..info.buffer_size()].as_chunks::<4>().0.to_vec(),
+        };
+        Ok(Design { width: info.width as usize, height: info.height as usize, pixels })
+    }
+
+    /// As it looks on `sheet`, no larger than `width` and `height`, and how high that is.
+    fn put(&self, sheet: &mut Sheet, width: u32, height: u32) -> u32 {
+        let scale = (width as f32 / self.width as f32).min(height as f32 / self.height as f32);
+        let (wide, high) = ((self.width as f32 * scale) as u32, (self.height as f32 * scale) as u32);
+        let from = |at: u32, all: usize| {
+            let a = (at as f32 / scale) as usize;
+            a.min(all - 1)..((((at + 1) as f32 / scale) as usize).max(a + 1)).min(all)
+        };
+        for y in 0..high {
+            for x in 0..wide {
+                let (rows, columns) = (from(y, self.height), from(x, self.width));
+                let (mut sum, mut count) = ([0; 3], 0);
+                for v in rows {
+                    for [r, g, b, a] in &self.pixels[v * self.width..][columns.clone()] {
+                        for (sum, c) in sum.iter_mut().zip([r, g, b]) {
+                            *sum += (u32::from(*c) * u32::from(*a) + u32::from(PAPER) * u32::from(255 - a)) / 255;
+                        }
+                        count += 1;
+                    }
+                }
+                let [r, g, b] = sum.map(|c| (c / count.max(1)) as u8);
+                sheet.fill((width - wide) / 2 + x, y, 1, 1, [r, g, b]);
+            }
+        }
+        high
+    }
+}
+
+/// `pet` under the design it was made from: large from each side, and then as
+/// small as it is on the screen, on something light and on something dark.
+pub fn preview_design(renderer: &mut Renderer, pet: &Pet, design: &Design) -> Result<Preview, Error> {
+    let manner = &pet.manner;
+    let mut front = Actor::settled(manner, 2.2, 0.5);
+    front.cat = Cat::facing_viewer(manner.clone());
+    let mut sitting = Actor::settled(manner, PI / 2.0, 0.4);
+    sitting.cat.rest(Trigger::Sitting);
+    sitting.wait(2.5);
+    let rate = 1.0 / Actor::moving(manner, 0.0, 320.0, 2.0).cat.stride_rate();
+    let mut stride: Vec<Actor> = (0..12).map(|i| Actor::moving(manner, 0.0, 320.0, 2.0 + i as f32 / 12.0 * rate)).collect();
+    stride.sort_by(|a, b| a.reach().total_cmp(&b.reach()));
+    let (gathered, stretched) = (stride.remove(0), stride.pop().expect("there are 12"));
+    let views = [
+        ("front", front),
+        ("sit", sitting),
+        ("standing", Actor::settled(manner, 2.2, 0.9)),
+        ("side", Actor::moving(manner, 0.0, 55.0, 2.4)),
+        ("run", stretched),
+        ("run, gathered", gathered),
+    ];
+    let side = WIDTH / 3;
+    let top = 700;
+    let mut sheet = Sheet::grey(WIDTH, top + side * 2 + LIFE_SIZE);
+    let used = design.put(&mut sheet, WIDTH, top);
+    let small = top + side * 2;
+    sheet.fill(WIDTH / 2, small, WIDTH / 2, LIFE_SIZE, [38; 3]);
+    for (i, (label, actor)) in views.iter().enumerate() {
+        let i = i as u32;
+        let figure = pet.figure(&actor.cat);
+        let mut shown = |x: u32, y: u32, side: u32| -> Result<(), Error> {
+            let unit = side as f32 / (HALF_SIZE * 2.0);
+            let image = renderer.image(&figure, ANCHOR * unit, unit, side)?;
+            sheet.put(x, y, side, &image);
+            Ok(())
+        };
+        shown(i % 3 * side, top + i / 3 * side, side)?;
+        shown(i * LIFE_SIZE + 40, small, LIFE_SIZE)?;
+        shown(WIDTH / 2 + i * LIFE_SIZE + 40, small, LIFE_SIZE)?;
+        let text = renderer.image(&Figure::text(&label.to_uppercase()), vec2(8.0, 12.0), 1.7, side)?;
+        sheet.put(i % 3 * side, top + i / 3 * side, side, &text);
+    }
+    debug_assert!(used <= top);
+    let legend = vec![
+        "top: the design".into(),
+        "below: front, sit, standing; side, the longest and the shortest moment of running".into(),
+        "last row: as small as on the screen, on light and on dark".into(),
+    ];
+    Ok(Preview { sheet, legend, warnings: vec![] })
 }
 
 /// Whether anything in a square image runs off its edge.
@@ -119,12 +252,64 @@ impl Actor {
     }
 
     /// One that rests the way `trigger` says.
+    /// How far its front paws are ahead of the others.
+    fn reach(&self) -> f32 {
+        let [a, b, c, d] = self.cat.pose.paws.map(|paw| paw.z);
+        a + b - c - d
+    }
+
     fn resting(manner: &Arc<Manner>, trigger: Trigger) -> Self {
         let mut actor = Self::settled(manner, 2.2, 0.4);
         actor.cat.rest(trigger);
         actor.wait(if trigger == Trigger::Sleeping { 5.0 } else { 2.5 });
         actor
     }
+
+    /// One that has just come to `spot`, which is at an edge of the screen.
+    fn at_edge(manner: &Arc<Manner>, spot: Vec2) -> Self {
+        let mut actor = Self::new(manner);
+        let from = spot.lerp(SCREEN / 2.0, 0.3);
+        actor.cat = Cat::new(from);
+        actor.cat.set_manner(manner.clone());
+        actor.cat.set_screen_bounds(ScreenBounds::all_edges(Vec2::ZERO, SCREEN));
+        actor.input.pointer = from;
+        actor.to(spot, 420.0);
+        actor
+    }
+
+    /// Goes to `spot` in a straight line, at `speed`.
+    fn to(&mut self, spot: Vec2, speed: f32) {
+        while self.input.pointer != spot {
+            let gap = spot - self.input.pointer;
+            self.input.pointer += gap.clamp_length_max(speed * DT);
+            if gap.length() < speed * DT {
+                self.input.pointer = spot;
+            }
+            self.step();
+        }
+    }
+
+    /// `count` moments of one step as it goes along the edge it is at.
+    fn along_edge(mut self, way: Vec2, count: usize) -> Vec<Self> {
+        let speed = 110.0;
+        self.to(self.input.pointer + way * speed, speed);
+        let (mut phase, mut last, mut out) = (0.0, self.cat.stride, vec![self.clone()]);
+        // Pets that glide have no steps, and are done after a while.
+        for _ in 0..(1.6 / DT) as usize {
+            self.input.pointer += way * speed * DT;
+            self.step();
+            phase += (self.cat.stride - last).rem_euclid(1.0);
+            last = self.cat.stride;
+            if phase >= out.len() as f32 / count as f32 {
+                out.push(self.clone());
+                if out.len() == count {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// One curled up asleep inside its corner nest.
     pub fn in_nest(manner: &Arc<Manner>) -> Self {
         let mut actor = Self::new(manner);
@@ -157,6 +342,50 @@ fn nest_tile(label: &str, actor: Option<Actor>) -> Tile {
     Tile { label: label.to_uppercase().replace('_', " "), content: actor.map_or(Content::Nest, Content::PetInNest) }
 }
 
+const LEFT: Vec2 = vec2(6.0, 380.0);
+const RIGHT: Vec2 = vec2(SCREEN.x - 6.0, 380.0);
+const TOP: Vec2 = vec2(420.0, 6.0);
+const BOTTOM: Vec2 = vec2(420.0, SCREEN.y - 4.0);
+
+/// The pet at every edge of the screen, and all it does there.
+fn edges(manner: &Arc<Manner>) -> Vec<Vec<Tile>> {
+    let at = |spot| Actor::at_edge(manner, spot);
+    let along = |label: &str, spot: Vec2, way: Vec2| -> Vec<Tile> {
+        let steps = at(spot).along_edge(way, EDGE_COLUMNS as usize);
+        steps.into_iter().enumerate().map(|(i, a)| tile(if i == 0 { label } else { "" }, a)).collect()
+    };
+    let still = [("left wall", LEFT), ("right wall", RIGHT), ("ceiling", TOP), ("floor", BOTTOM)];
+    let mut rows: Vec<Vec<Tile>> = vec![
+        still
+            .into_iter()
+            .map(|(label, spot)| {
+                let mut actor = at(spot);
+                actor.wait(0.9);
+                tile(label, actor)
+            })
+            .collect(),
+    ];
+    if !manner.does(Trigger::WallMove) {
+        rows.push(along("up the wall", LEFT, vec2(0.0, -1.0)));
+    }
+    if !manner.does(Trigger::CeilingMove) {
+        rows.push(along("along the top", TOP, vec2(1.0, 0.0)));
+    }
+    let own = manner.actions.iter().enumerate().filter(|(_, a)| a.on.at_edge());
+    rows.extend(own.map(|(i, _)| moments(manner, i, EDGE_COLUMNS as usize)));
+    rows
+}
+
+/// The rest an action is for, if it is for one.
+fn resting_at(action: &Action) -> Option<Trigger> {
+    match action.when.as_ref().and_then(|when| when.posture) {
+        Some(Posture::Sit) => Some(Trigger::Sitting),
+        Some(Posture::Lie) => Some(Trigger::Lying),
+        Some(Posture::Sleep) => Some(Trigger::Sleeping),
+        _ => action.on.rests().then_some(action.on),
+    }
+}
+
 /// The pet doing its action number `index`, in `count` moments of it.
 fn moments(manner: &Arc<Manner>, index: usize, count: usize) -> Vec<Tile> {
     let action = &manner.actions[index];
@@ -170,8 +399,25 @@ fn moments(manner: &Arc<Manner>, index: usize, count: usize) -> Vec<Tile> {
             let rate = 1.0 / Actor::moving(manner, 0.0, 320.0, 2.0).cat.stride_rate();
             (0..count).map(|i| Actor::moving(manner, 0.0, 320.0, 2.0 + moment(i) * rate)).collect()
         }
+        Trigger::WallMove => Actor::at_edge(manner, LEFT).along_edge(vec2(0.0, -1.0), count),
+        Trigger::CeilingMove => Actor::at_edge(manner, TOP).along_edge(vec2(1.0, 0.0), count),
         on => {
-            let mut actor = if on.rests() { Actor::resting(manner, on) } else { Actor::settled(manner, 2.2, 0.5) };
+            let edge = match on.idles_at() {
+                Some(EdgeSide::Wall) => Some(LEFT),
+                Some(EdgeSide::Ceiling) => Some(TOP),
+                Some(EdgeSide::Floor) => Some(BOTTOM),
+                None if on == Trigger::EdgeEnter => Some(LEFT),
+                None => None,
+            };
+            let mut actor = if let Some(spot) = edge {
+                let mut actor = Actor::at_edge(manner, spot);
+                actor.wait(if on == Trigger::EdgeEnter { 0.1 } else { 1.0 });
+                actor
+            } else if let Some(rest) = resting_at(action) {
+                Actor::resting(manner, rest)
+            } else {
+                Actor::settled(manner, 2.2, 0.5)
+            };
             actor.cat.perform(index);
             (0..count)
                 .map(|_| {
@@ -251,6 +497,7 @@ pub struct Preview {
 }
 
 const WIDTH: u32 = 1568;
+const EDGE_COLUMNS: u32 = 7;
 
 fn draw(renderer: &mut Renderer, pet: &Pet, rows: Vec<Vec<Tile>>, columns: &[u32]) -> Result<Preview, Error> {
     let height = columns.iter().map(|c| WIDTH / c).sum();
@@ -274,6 +521,10 @@ fn draw(renderer: &mut Renderer, pet: &Pet, rows: Vec<Vec<Tile>>, columns: &[u32
                     let image = renderer.image(&figure, ANCHOR * unit, unit, side)?;
                     let cut = is_cut_off(&image, side);
                     sheet.put(x as u32 * side, y, side, &image);
+                    if let Some(screen) = actor.cat.screen_bounds() {
+                        let from = ANCHOR - actor.cat.screen();
+                        sheet.frame(x as u32 * side, y, side, (from + screen.min) * unit, (from + screen.max) * unit);
+                    }
                     cut
                 }
                 Content::Nest => {
@@ -353,16 +604,64 @@ pub fn preview_nest(renderer: &mut Renderer, pet: &Pet) -> Result<Preview, Error
     draw(renderer, pet, vec![row], &[2])
 }
 
+/// `pet` at every edge of the screen, which is where it is dark beyond.
+pub fn preview_edges(renderer: &mut Renderer, pet: &Pet) -> Result<Preview, Error> {
+    let rows = edges(&pet.manner);
+    let columns: Vec<u32> = std::iter::once(4).chain(rows.iter().skip(1).map(|_| EDGE_COLUMNS)).collect();
+    draw(renderer, pet, rows, &columns)
+}
+
+/// Where the pointer is after `t` seconds of going around the screen, with a
+/// stop of `pause` seconds at every edge.
+fn around_the_edges(t: f32, pause: f32) -> Vec2 {
+    let stops = [
+        (SCREEN / 2.0, 0.5),
+        (vec2(4.0, 420.0), 0.0),
+        (vec2(4.0, 260.0), pause),
+        (vec2(4.0, 60.0), 0.0),
+        (vec2(120.0, 4.0), 0.0),
+        (vec2(480.0, 4.0), pause),
+        (vec2(SCREEN.x - 120.0, 4.0), 0.0),
+        (vec2(SCREEN.x - 4.0, 60.0), 0.0),
+        (vec2(SCREEN.x - 4.0, 400.0), pause),
+        (vec2(SCREEN.x - 160.0, SCREEN.y - 4.0), 0.0),
+        (vec2(520.0, SCREEN.y - 4.0), pause),
+    ];
+    let mut left = t;
+    let mut from = stops[0].0;
+    for (to, stop) in stops {
+        let travel = from.distance(to) / 300.0;
+        if left < travel {
+            return from.lerp(to, left / travel);
+        }
+        left -= travel;
+        if left < stop {
+            return to;
+        }
+        left -= stop;
+        from = to;
+    }
+    from
+}
+
 /// Replay real input through the controller, including all eligibility checks.
 pub fn simulate(pet: &Pet, scenario: &str) -> Result<String, String> {
     let mut a = Actor::new(&pet.manner);
+    let habits = pet.manner.edge_habits();
+    let pause = if habits.idle == EdgeIdle::Drop { habits.drop_after + 2. } else { 6. };
+    if scenario == "edges" {
+        a.cat = Cat::new(around_the_edges(0., pause));
+        a.cat.set_manner(pet.manner.clone());
+        a.cat.set_screen_bounds(ScreenBounds::all_edges(Vec2::ZERO, SCREEN));
+    }
     let duration = match scenario {
+        "edges" => 13. + 4. * pause,
         "idle" => pet.manner.habits.lie_after + 2.,
         "sleep-cycle" => pet.manner.habits.sleep_after + 5.,
         "nest" => 6.,
         "interactions" => 12.,
         "rapid-click" | "drag" => 4.,
-        _ => return Err("choose idle, sleep-cycle, nest, rapid-click, drag or interactions".into()),
+        _ => return Err("choose idle, sleep-cycle, nest, edges, rapid-click, drag or interactions".into()),
     };
     let mut last = String::new();
     let mut lines = Vec::new();
@@ -397,6 +696,7 @@ pub fn simulate(pet: &Pet, scenario: &str) -> Result<String, String> {
             }
             "nest" if i == 30 => a.cat.go_to_nest(vec2(240., 100.)),
             "nest" if i == 270 => a.cat.wake_from_nest(),
+            "edges" => a.input.pointer = around_the_edges(i as f32 / 60., pause),
             "rapid-click" => a.input.buttons[0] = matches!(i, 30 | 36 | 42),
             "drag" => {
                 a.input.buttons[0] = (30..100).contains(&i);
@@ -428,6 +728,13 @@ pub fn simulate(pet: &Pet, scenario: &str) -> Result<String, String> {
             "stand"
         };
         let mut label = state.to_string();
+        if let Some(side) = c.edge_side() {
+            label += match side {
+                EdgeSide::Wall => " at wall",
+                EdgeSide::Ceiling => " at ceiling",
+                EdgeSide::Floor => " at floor",
+            };
+        }
         if let Some(n) = c.action_index() {
             label += &format!(" #{} {}", n + 1, pet.manner.actions[n].on.name());
         }
@@ -465,6 +772,29 @@ mod tests {
             [red(0, 0), red(1, 0), red(2, 1), red(3, 0), red(3, 1)],
             [(100, 0), (49, 64), (49, 64), (100, 0), (49, 64)]
         );
+    }
+
+    #[test]
+    fn reads_a_design_of_any_kind_of_png() {
+        let path = std::env::temp_dir().join(format!("cat-cursor-design-{}.png", std::process::id()));
+        for (color, data) in [
+            (png::ColorType::Grayscale, vec![0, 255]),
+            (png::ColorType::Rgb, vec![0, 0, 0, 255, 255, 255]),
+            (png::ColorType::Rgba, vec![0, 0, 0, 255, 9, 9, 9, 0]),
+        ] {
+            let mut encoder = png::Encoder::new(File::create(&path).unwrap(), 2, 1);
+            encoder.set_color(color);
+            encoder.write_header().unwrap().write_image_data(&data).unwrap();
+            let mut sheet = Sheet::new(8, 4, [1, 2, 3]);
+            assert_eq!(Design::open(&path).unwrap().put(&mut sheet, 4, 4), 2);
+            let red = |x: usize, y: usize| sheet.pixels[(y * 8 + x) * 4];
+            // Paper shows where nothing is drawn.
+            let right = if color == png::ColorType::Rgba { PAPER } else { 255 };
+            assert_eq!([red(0, 0), red(1, 1), red(2, 0), red(3, 1), red(4, 0), red(0, 2)], [0, 0, right, right, 1, 1]);
+        }
+        std::fs::write(&path, b"JFIF").unwrap();
+        assert!(Design::open(&path).err().unwrap().contains("has to be a PNG"));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

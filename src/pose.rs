@@ -71,6 +71,12 @@ pub struct Pose {
     pub eye_delta: [f32; 2],
     pub eye_open: f32,
     pub eye_happy: f32,
+    /// How much larger the eyes and their pupils are than usual, and what the
+    /// brows do.
+    pub eye_size: f32,
+    pub pupil_size: f32,
+    pub brow_up: f32,
+    pub brow_slant: f32,
 
     /// Ground shadow scale & alpha modulation (shrinks when airborne).
     pub shadow_scale: f32,
@@ -108,6 +114,10 @@ impl Default for Pose {
             eye_delta: [0.; 2],
             eye_open: 1.0,
             eye_happy: 0.0,
+            eye_size: 0.0,
+            pupil_size: 0.0,
+            brow_up: 0.0,
+            brow_slant: 0.0,
             shadow_scale: 1.0,
             shadow_alpha: 1.0,
         }
@@ -147,6 +157,42 @@ impl Pose {
     }
 
     /// Moves every joint by what `change` has for it.
+    /// The same pose with what is on its left on its right.
+    pub fn mirrored(&self) -> Pose {
+        let flip = |p: Vec3| vec3(-p.x, p.y, p.z);
+        let [fl, fr, bl, br] = self.paws;
+        let mut pose = *self;
+        pose.pelvis = flip(self.pelvis);
+        pose.chest = flip(self.chest);
+        pose.head = flip(self.head);
+        pose.paws = [flip(fr), flip(fl), flip(br), flip(bl)];
+        pose.paw_curl = [self.paw_curl[1], self.paw_curl[0], self.paw_curl[3], self.paw_curl[2]];
+        for turn in [
+            &mut pose.root_yaw,
+            &mut pose.root_roll,
+            &mut pose.pelvis_roll,
+            &mut pose.chest_roll,
+            &mut pose.head_yaw,
+            &mut pose.head_roll,
+            &mut pose.tail_side,
+            &mut pose.tail_curl_side,
+            &mut pose.wobble.x,
+            &mut pose.look.x,
+        ] {
+            *turn = -*turn;
+        }
+        for pair in [
+            &mut pose.ear_pitch,
+            &mut pose.ear_splay,
+            &mut pose.wing_flap,
+            &mut pose.wing_sweep,
+            &mut pose.eye_delta,
+        ] {
+            pair.swap(0, 1);
+        }
+        pose
+    }
+
     pub fn plus(&self, change: &Pose) -> Pose {
         let mut pose = *self;
         for (a, c) in pose.joints_mut().iter_mut().zip(change.joints()) {
@@ -189,6 +235,10 @@ fn springs() -> (Pose, Pose) {
         eye_delta: [34.; 2],
         eye_open: 34.0,
         eye_happy: 22.0,
+        eye_size: 30.0,
+        pupil_size: 30.0,
+        brow_up: 24.0,
+        brow_slant: 24.0,
         shadow_scale: 20.0,
         shadow_alpha: 20.0,
     };
@@ -221,6 +271,10 @@ fn springs() -> (Pose, Pose) {
         eye_delta: [0.85; 2],
         eye_open: 0.85,
         eye_happy: 0.80,
+        eye_size: 0.62,
+        pupil_size: 0.8,
+        brow_up: 0.7,
+        brow_slant: 0.7,
         shadow_scale: 0.85,
         shadow_alpha: 0.85,
     };

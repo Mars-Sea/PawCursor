@@ -23,12 +23,14 @@ pub const BUILT_IN: [(&str, &str); 2] =
 pub const RIG_FILE: &str = "pet.toml";
 
 const MAX_TEXT: u64 = 256 * 1024;
-const MAX_PARTS: usize = 24;
+pub const MAX_PARTS: usize = 40;
 const MAX_MARKS: usize = 32;
 const MAX_ACTIONS: usize = 64;
 const MAX_KEYS: usize = 24;
 /// Colors that `parts` may have between them; the shader has room for no more.
 pub const MAX_PART_COLORS: usize = 5;
+/// What fits in the tag of a primitive.
+pub const MAX_OUTLINES: usize = 31;
 /// Letters that fit in a speech bubble.
 const MAX_SPEECH: usize = 8;
 
@@ -85,6 +87,7 @@ pub struct Rig {
     pub blob: BlobShape,
     pub eyes: Eyes,
     pub mouth: Mouth,
+    pub look: Look,
     pub parts: Vec<Part>,
     pub marks: Vec<Mark>,
 }
@@ -183,6 +186,8 @@ struct File {
     #[serde(default)]
     mouth: Mouth,
     #[serde(default)]
+    look: Look,
+    #[serde(default)]
     habits: Habits,
     #[serde(default)]
     feedback: Feedback,
@@ -254,6 +259,9 @@ pub struct Shape {
     pub chest: f32,
     pub leg_length: f32,
     pub leg_width: f32,
+    pub body_length: f32,
+    /// How high the color of the paws goes up the legs.
+    pub socks: f32,
 }
 
 impl Default for Shape {
@@ -267,6 +275,8 @@ impl Default for Shape {
             chest: 1.0,
             leg_length: 1.0,
             leg_width: 1.0,
+            body_length: 1.0,
+            socks: 1.0,
         }
     }
 }
@@ -409,11 +419,93 @@ pub struct Eyes {
     pub spread: f32,
     /// Degrees further up the face.
     pub up: f32,
+    /// How high an eye is next to how wide.
+    pub height: f32,
+    /// Half the width of a line around the eye; none at 0.
+    pub line: f32,
+    /// The pupil and the glint in it, next to the eye.
+    pub pupil: f32,
+    pub glint: f32,
+    /// How far the upper lid hangs over the open eye, up to 1.
+    pub lid: f32,
+    /// Degrees the lid leans: above 0 the inner end is lower, which looks stern.
+    pub slant: f32,
+    pub brow: Option<Brow>,
 }
 
 impl Default for Eyes {
     fn default() -> Self {
-        Eyes { size: 1.0, spread: 1.0, up: 0.0 }
+        Eyes {
+            size: 1.0,
+            spread: 1.0,
+            up: 0.0,
+            height: 1.0,
+            line: 0.0,
+            pupil: 0.72,
+            glint: 1.0,
+            lid: 0.0,
+            slant: 0.0,
+            brow: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Brow {
+    pub length: f32,
+    pub width: f32,
+    /// How far above the middle of the eye it is.
+    pub up: f32,
+    pub slant: f32,
+    pub color: Option<Hex>,
+}
+
+impl Default for Brow {
+    fn default() -> Self {
+        Brow { length: 7.0, width: 0.9, up: 7.0, slant: 0.0, color: None }
+    }
+}
+
+/// How the whole pet is drawn. Without any of it: flat colors in a white rim.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Look {
+    /// Half the width of the ink line around and inside of the pet; none at 0.
+    pub ink: f32,
+    /// The white rim of a sticker.
+    pub rim: f32,
+    /// What `fur` looks like in the shade; the other colors darken as much.
+    pub shade: Option<Hex>,
+    /// How much of the pet is in the shade.
+    pub shade_amount: f32,
+    pub fluff: Fluff,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { ink: 0.0, rim: 3.1, shade: None, shade_amount: 0.4, fluff: Fluff::default() }
+    }
+}
+
+/// How far tufts of fur stick out, and how far apart they are.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fluff {
+    pub body: f32,
+    pub tail: f32,
+    pub legs: f32,
+    pub paws: f32,
+    pub spacing: Option<f32>,
+}
+
+impl Fluff {
+    pub fn spacing(&self) -> f32 {
+        self.spacing.unwrap_or(7.0)
+    }
+
+    pub fn most(&self) -> f32 {
+        self.body.max(self.tail).max(self.legs).max(self.paws)
     }
 }
 
@@ -424,11 +516,14 @@ pub struct Mouth {
     pub size: f32,
     pub forward: f32,
     pub up: f32,
+    pub fangs: bool,
+    /// How far the tongue hangs out.
+    pub tongue: f32,
 }
 
 impl Default for Mouth {
     fn default() -> Self {
-        Mouth { size: 1.0, forward: 0.0, up: 0.0 }
+        Mouth { size: 1.0, forward: 0.0, up: 0.0, fangs: true, tongue: 0.0 }
     }
 }
 
@@ -661,13 +756,42 @@ pub struct Part {
     #[serde(default)]
     pub foreground: bool,
     pub on: Bone,
+    #[serde(default)]
+    pub shape: PartShape,
     pub from: [f32; 3],
     pub to: Option<[f32; 3]>,
+    /// The third corner of a blade.
+    pub tip: Option<[f32; 3]>,
+    /// The half-axes of an egg, and how it is turned.
+    pub size: Option<[f32; 3]>,
+    #[serde(default)]
+    pub turn: [f32; 3],
+    /// Of a stick, and how round the corners of a blade are.
+    #[serde(default)]
     pub radius: f32,
     pub radius_to: Option<f32>,
+    /// How far tufts of fur stick out of a stick, toward its end.
+    #[serde(default)]
+    pub tufts: f32,
     pub color: Option<Hex>,
+    /// Has an ink line around it.
+    #[serde(default)]
+    pub outline: bool,
+    /// Those that are joined have one line around them all.
+    pub join: Option<String>,
     #[serde(default)]
     pub mirror: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartShape {
+    /// A ball, or a stick with round ends.
+    #[default]
+    Stick,
+    Egg,
+    /// A flat triangle.
+    Blade,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -720,10 +844,22 @@ pub enum PoseName {
     Stretch,
     Ball,
     Fallen,
+    /// Held against a side of the screen, or against its top.
+    Wall,
+    Ceiling,
 }
 
 impl PoseName {
-    const COUNT: usize = 7;
+    const COUNT: usize = 9;
+}
+
+/// A border of the screen a pet can be at, whether it climbs there or stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSide {
+    Wall,
+    Ceiling,
+    Floor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -781,10 +917,19 @@ pub enum Trigger {
     VolumeDown,
     Mute,
     Unmute,
+    /// Over and over, while it goes along a border of the screen.
+    WallMove,
+    CeilingMove,
+    /// Now and then, for as long as it stays at a border of the screen.
+    WallIdle,
+    CeilingIdle,
+    FloorIdle,
+    EdgeEnter,
+    EdgeDrop,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 41] = [
+    pub const ALL: [Trigger; 48] = [
         Trigger::LeftClick,
         Trigger::RightClick,
         Trigger::MiddleClick,
@@ -826,6 +971,13 @@ impl Trigger {
         Trigger::VolumeDown,
         Trigger::Mute,
         Trigger::Unmute,
+        Trigger::WallMove,
+        Trigger::CeilingMove,
+        Trigger::WallIdle,
+        Trigger::CeilingIdle,
+        Trigger::FloorIdle,
+        Trigger::EdgeEnter,
+        Trigger::EdgeDrop,
     ];
 
     pub fn name(self) -> &'static str {
@@ -871,15 +1023,40 @@ impl Trigger {
             Trigger::VolumeDown => "volume_down",
             Trigger::Mute => "mute",
             Trigger::Unmute => "unmute",
+            Trigger::WallMove => "wall_move",
+            Trigger::CeilingMove => "ceiling_move",
+            Trigger::WallIdle => "wall_idle",
+            Trigger::CeilingIdle => "ceiling_idle",
+            Trigger::FloorIdle => "floor_idle",
+            Trigger::EdgeEnter => "edge_enter",
+            Trigger::EdgeDrop => "edge_drop",
         }
     }
 
     pub fn loops(self) -> bool {
-        matches!(self, Trigger::Walk | Trigger::Run)
+        matches!(self, Trigger::Walk | Trigger::Run | Trigger::WallMove | Trigger::CeilingMove)
     }
 
     pub fn rests(self) -> bool {
         matches!(self, Trigger::Standing | Trigger::Sitting | Trigger::Lying | Trigger::Sleeping)
+            || self.idles_at().is_some()
+    }
+
+    /// The border it has to be at for this to happen now and then.
+    pub fn idles_at(self) -> Option<EdgeSide> {
+        match self {
+            Trigger::WallIdle => Some(EdgeSide::Wall),
+            Trigger::CeilingIdle => Some(EdgeSide::Ceiling),
+            Trigger::FloorIdle => Some(EdgeSide::Floor),
+            _ => None,
+        }
+    }
+
+    /// Whether it belongs to a border of the screen, and so goes on top of the
+    /// way the pet is held there.
+    pub fn at_edge(self) -> bool {
+        self.idles_at().is_some()
+            || matches!(self, Trigger::WallMove | Trigger::CeilingMove | Trigger::EdgeEnter | Trigger::EdgeDrop)
     }
 }
 
@@ -1139,6 +1316,10 @@ channels! {
     EyeLeft "eye_open_left" 1.0 |p,v| p.eye_delta[0]+=v;
     EyeRight "eye_open_right" 1.0 |p,v| p.eye_delta[1]+=v;
     EyeHappy "eye_happy" 1.0 |p, v| p.eye_happy += v;
+    EyeSize "eye_size" 1.5 |p, v| p.eye_size += v;
+    PupilSize "pupil_size" 1.0 |p, v| p.pupil_size += v;
+    BrowUp "brow_up" 8.0 |p, v| p.brow_up += v;
+    BrowSlant "brow_slant" 45.0 |p, v| p.brow_slant += deg(v);
 }
 
 impl Channel {
@@ -1195,6 +1376,7 @@ pub struct Action {
 #[serde(deny_unknown_fields)]
 pub struct Condition {
     pub posture: Option<Posture>,
+    pub edge: Option<EdgeSide>,
     pub recent_count_min: Option<usize>,
     pub within: Option<f32>,
 }
@@ -1321,9 +1503,25 @@ impl Manner {
             {
                 out.push(format!("action {} ({}) adds to another track on the same channel", i + 1, a.on.name()));
             }
+            let edge = self.edge_habits();
+            let lets_go = edge.idle == EdgeIdle::Drop;
+            let latches = |side| match side {
+                EdgeSide::Wall => edge.wall != WallMode::None,
+                EdgeSide::Ceiling => edge.ceiling != CeilingMode::None,
+                EdgeSide::Floor => false,
+            };
+            if a.on == Trigger::EdgeDrop && !(lets_go && (latches(EdgeSide::Wall) || latches(EdgeSide::Ceiling))) {
+                out.push(format!("action {} (edge_drop) never happens unless it climbs and edge_idle is drop", i + 1));
+            }
             // play_tricks waits for a 95% blend before arming a rest timer.
             let window = match a.on {
-                Trigger::Standing => h.sit_after - 0.5,
+                Trigger::WallIdle | Trigger::CeilingIdle if a.on.idles_at().is_some_and(latches) => {
+                    if !lets_go {
+                        continue;
+                    }
+                    h.edge_drop_after - 0.5
+                }
+                Trigger::Standing | Trigger::WallIdle | Trigger::CeilingIdle | Trigger::FloorIdle => h.sit_after - 0.5,
                 Trigger::Sitting => h.lie_after - h.sit_after - 0.6,
                 Trigger::Lying => h.sleep_after - h.lie_after - 1.0,
                 _ => continue,
@@ -1348,6 +1546,10 @@ impl Manner {
     /// The pet's own version of the built-in `pose`.
     pub fn own(&self, name: PoseName, pose: Pose) -> Pose {
         pose.plus(&self.poses[name as usize])
+    }
+
+    pub fn does(&self, on: Trigger) -> bool {
+        self.actions.iter().any(|a| a.on == on)
     }
 
     pub fn stand(&self) -> Pose {
@@ -1387,6 +1589,21 @@ impl Manner {
             pose.chest.y += higher * chest;
             pose.head.y += higher * chest;
         }
+        if file.morphology == Morphology::Quadruped {
+            let longer = (file.shape.body_length - 1.0) * 15.0;
+            for name in [PoseName::Stand, PoseName::Stretch, PoseName::Lie, PoseName::Sleep, PoseName::Fallen] {
+                let pose = &mut manner.poses[name as usize];
+                pose.pelvis.z -= longer;
+                pose.chest.z += longer;
+                pose.head.z += longer;
+                for (i, paw) in pose.paws.iter_mut().enumerate() {
+                    paw.z += if i < 2 { longer } else { -longer };
+                }
+            }
+            let pose = &mut manner.poses[PoseName::Sit as usize];
+            pose.chest.y += longer * 1.4;
+            pose.head.y += longer * 1.4;
+        }
         manner
     }
 }
@@ -1423,6 +1640,12 @@ impl Problems {
     }
 }
 
+/// How many separate lines go around `parts`.
+fn outlines(parts: &[Part]) -> usize {
+    let lone: usize = parts.iter().filter(|p| p.outline && p.join.is_none()).map(|p| 1 + usize::from(p.mirror)).sum();
+    lone + parts.iter().filter_map(|p| p.join.as_ref()).collect::<std::collections::BTreeSet<_>>().len()
+}
+
 fn check_look(file: &File, bad: &mut Problems) {
     let shape = &file.shape;
     for (what, value) in [
@@ -1433,15 +1656,20 @@ fn check_look(file: &File, bad: &mut Problems) {
         ("shape.belly", shape.belly),
         ("shape.chest", shape.chest),
     ] {
-        bad.range(what, value, 0.7, 1.35);
+        bad.range(what, value, 0.5, 1.6);
     }
-    bad.range("shape.leg_length", shape.leg_length, 0.6, 1.25);
+    bad.range("shape.leg_length", shape.leg_length, 0.6, 1.4);
+    bad.range("shape.body_length", shape.body_length, 0.7, 1.6);
+    bad.range("shape.socks", shape.socks, 0.0, 2.6);
+    if shape.body_length != 1.0 && file.morphology != Morphology::Quadruped {
+        bad.add("shape.body_length is only for quadrupeds");
+    }
     bad.range("shape.leg_width", shape.leg_width, 0.6, 1.6);
     bad.range("ears.length", file.ears.length, 0.3, 2.0);
     bad.range("ears.width", file.ears.width, 0.5, 1.8);
     bad.range("tail.length", file.tail.length, 0.05, 1.5);
     for radius in file.tail.radius.into_iter().flatten() {
-        bad.range("tail.radius", radius, 1.0, 10.0);
+        bad.range("tail.radius", radius, 1.0, 14.0);
     }
     bad.range("wings.span", file.wings.span, 0.4, 1.8);
     bad.range("wings.width", file.wings.width, 0.5, 1.6);
@@ -1455,6 +1683,33 @@ fn check_look(file: &File, bad: &mut Problems) {
     bad.range("eyes.size", file.eyes.size, 0.4, 1.6);
     bad.range("eyes.spread", file.eyes.spread, 0.5, 1.8);
     bad.range("eyes.up", file.eyes.up, -20.0, 30.0);
+    bad.range("eyes.height", file.eyes.height, 0.4, 1.8);
+    bad.range("eyes.line", file.eyes.line, 0.0, 1.5);
+    bad.range("eyes.pupil", file.eyes.pupil, 0.1, 1.0);
+    bad.range("eyes.glint", file.eyes.glint, 0.0, 2.0);
+    bad.range("eyes.lid", file.eyes.lid, 0.0, 0.95);
+    bad.range("eyes.slant", file.eyes.slant, -45.0, 45.0);
+    if let Some(brow) = &file.eyes.brow {
+        bad.range("eyes.brow.length", brow.length, 1.0, 16.0);
+        bad.range("eyes.brow.width", brow.width, 0.3, 3.0);
+        bad.range("eyes.brow.up", brow.up, 0.0, 16.0);
+        bad.range("eyes.brow.slant", brow.slant, -45.0, 45.0);
+    }
+    if file.colors.pupil.is_none() && (file.eyes.lid > 0.0 || file.eyes.slant != 0.0) {
+        bad.add("eyes.lid and eyes.slant need colors.pupil: without one the eyes are hollow rings");
+    }
+    let (look, fluff) = (&file.look, &file.look.fluff);
+    bad.range("look.ink", look.ink, 0.0, 1.5);
+    bad.range("look.rim", look.rim, 0.0, 5.0);
+    bad.range("look.shade_amount", look.shade_amount, 0.0, 1.0);
+    for (what, value) in [("body", fluff.body), ("tail", fluff.tail), ("legs", fluff.legs), ("paws", fluff.paws)] {
+        bad.range(format_args!("look.fluff.{what}"), value, 0.0, 4.0);
+    }
+    bad.range("look.fluff.spacing", fluff.spacing(), 3.0, 16.0);
+    if look.ink == 0.0 && look.rim < 1.0 {
+        bad.add("look.rim below 1 needs look.ink: nothing would set the pet apart from the screen");
+    }
+    bad.range("mouth.tongue", file.mouth.tongue, 0.0, 2.0);
     bad.range("mouth.size", file.mouth.size, 0.3, 1.6);
     bad.range("mouth.forward", file.mouth.forward, -5.0, 20.0);
     bad.range("mouth.up", file.mouth.up, -10.0, 10.0);
@@ -1471,11 +1726,45 @@ fn check_look(file: &File, bad: &mut Problems) {
         if part.tint_to.is_some() && !part.foreground {
             bad.add("tint_to needs foreground = true");
         }
-        for at in part.from.into_iter().chain(part.to.into_iter().flatten()) {
+        for at in [Some(part.from), part.to, part.tip].into_iter().flatten().flatten() {
             bad.range(format_args!("a coordinate of parts[{i}]"), at, -45.0, 45.0);
         }
-        for radius in [Some(part.radius), part.radius_to].into_iter().flatten() {
-            bad.range(format_args!("a radius of parts[{i}]"), radius, 0.4, 16.0);
+        bad.range(format_args!("tufts of parts[{i}]"), part.tufts, 0.0, 4.0);
+        if part.tufts > 0.0 && (part.shape != PartShape::Stick || part.foreground) {
+            bad.add(format!("parts[{i}].tufts only grow on sticks that are not in the foreground"));
+        }
+        match part.shape {
+            PartShape::Stick => {
+                for radius in [Some(part.radius), part.radius_to].into_iter().flatten() {
+                    bad.range(format_args!("a radius of parts[{i}]"), radius, 0.2, 16.0);
+                }
+                if part.size.is_some() || part.tip.is_some() || part.turn != [0.0; 3] {
+                    bad.add(format!("parts[{i}] is a stick, which has from, to, radius and radius_to only"));
+                }
+            }
+            PartShape::Egg => {
+                for half in part.size.into_iter().flatten() {
+                    bad.range(format_args!("size of parts[{i}]"), half, 0.5, 24.0);
+                }
+                for angle in part.turn {
+                    bad.range(format_args!("turn of parts[{i}]"), angle, -180.0, 180.0);
+                }
+                if part.size.is_none() || part.to.is_some() || part.tip.is_some() || part.radius != 0.0 || part.radius_to.is_some() {
+                    bad.add(format!("parts[{i}] is an egg, which has from, size and turn only"));
+                }
+            }
+            PartShape::Blade => {
+                bad.range(format_args!("radius of parts[{i}]"), part.radius, 0.0, 6.0);
+                if part.to.is_none() || part.tip.is_none() || part.size.is_some() || part.radius_to.is_some() || part.turn != [0.0; 3] {
+                    bad.add(format!("parts[{i}] is a blade, which has from, to, tip and radius only"));
+                }
+            }
+        }
+        if part.foreground && (part.shape != PartShape::Stick || part.outline) {
+            bad.add(format!("parts[{i}] is in the foreground, where only plain sticks go"));
+        }
+        if part.join.is_some() && !part.outline {
+            bad.add(format!("parts[{i}].join needs outline = true"));
         }
         if let Some(color) = part.color.filter(|c| !colors.contains(c)) {
             colors.push(color);
@@ -1512,6 +1801,10 @@ fn check_look(file: &File, bad: &mut Problems) {
             (MarkShape::Stripe, ..) => bad.add(format!("marks[{i}] is a stripe, which has at, to and width only")),
         }
     }
+    if outlines(&file.parts) > MAX_OUTLINES {
+        bad.add(format!("only {MAX_OUTLINES} separate outlines fit, counting mirrored ones twice; join some"));
+    }
+
     let marks: usize = file.marks.iter().map(|m| count(m.mirror)).sum();
     if marks > MAX_MARKS {
         bad.add(format!("there are {marks} marks, counting mirrored ones twice, but only {MAX_MARKS} fit"));
@@ -1630,9 +1923,10 @@ fn check_action(i: usize, from: ActionFile, parts: &[Part], bad: &mut Problems) 
     let seconds = from.seconds.unwrap_or(1.0);
     bad.range(format_args!("{what}: seconds"), seconds, 0.2, 10.0);
     if from.every.is_some() && !from.on.rests() {
-        bad.add(format!("{what} cannot have every: only standing, sitting, lying and sleeping happen now and then"));
+        bad.add(format!("{what} cannot have every: only standing, sitting, lying, sleeping and the idles at an edge happen now and then"));
     }
-    let every = from.every.unwrap_or(if from.on == Trigger::Standing { [1.5, 4.0] } else { [12.0, 30.0] });
+    let often = from.on == Trigger::Standing || from.on.idles_at().is_some();
+    let every = from.every.unwrap_or(if often { [1.5, 4.0] } else { [12.0, 30.0] });
     bad.range(format_args!("{what}: every"), every[0], 0.5, 3600.0);
     if !every[1].is_finite() || every[1] < every[0] {
         bad.add(format!("{what}: every is [shortest, longest]"));
@@ -1687,9 +1981,13 @@ fn check_action(i: usize, from: ActionFile, parts: &[Part], bad: &mut Problems) 
             let least = if channel.is_joint() || channel.is_turn() { -channel.most() } else { 0.0 };
             bad.range(&what, key.1, least, channel.most());
         }
+        // The pointer is no place to reach for while the body is held to a wall.
+        if from.on.at_edge() && matches!(channel, Channel::ReachLeft | Channel::ReachRight) {
+            bad.add(format!("{what} does not work at an edge of the screen: move front_left or front_right instead"));
+        }
         if from.on.loops() {
             if !channel.is_joint() && channel != Channel::Mouth {
-                bad.add(format!("{what} does not work while it walks or runs"));
+                bad.add(format!("{what} does not work while it walks or runs, or goes along an edge"));
             }
             if first.1 != last.1 {
                 bad.add(format!("{what} has to end where it started, because the steps repeat"));
@@ -1867,12 +2165,13 @@ impl Pet {
             blob,
             eyes,
             mouth,
+            look,
             nest,
             parts,
             marks,
             ..
         } = file;
-        let rig = Rig { morphology, colors, shape, ears, tail, wings, beak, arms, blob, eyes, mouth, parts, marks };
+        let rig = Rig { morphology, colors, shape, ears, tail, wings, beak, arms, blob, eyes, mouth, look, parts, marks };
         bad.end(Pet { id: id.into(), name, author, description, manner, nest, rig: Box::new(rig) })
     }
 
@@ -1923,7 +2222,7 @@ pub(crate) fn busiest(ears: &str) -> String {
     for i in 0..MAX_PARTS / 2 {
         let bone = ["head", "chest", "hips", "tail"][i % 4];
         let color = i % MAX_PART_COLORS;
-        writeln!(text, "[[parts]]\non = \"{bone}\"\nfrom = [4, {i}, 9]\nto = [8, {i}, 12]\nradius = 3\nradius_to = 1\ncolor = \"#00000{color}\"\nmirror = true")
+        writeln!(text, "[[parts]]\non = \"{bone}\"\nfrom = [4, {i}, 9]\nto = [8, {i}, 12]\nradius = 3\nradius_to = 1\ncolor = \"#00000{color}\"\noutline = {}\ntufts = 2\nmirror = true", i < MAX_OUTLINES / 2)
             .expect("writing to a string works");
     }
     for i in 0..MAX_MARKS / 4 {
@@ -1936,7 +2235,8 @@ pub(crate) fn busiest(ears: &str) -> String {
         writeln!(text, "[[actions]]\non = \"{}\"\n{more}[actions.tracks]", trigger.name())
             .expect("writing to a string works");
         for channel in Channel::ALL {
-            if channel.is_joint() || *channel == Channel::Mouth || !trigger.loops() {
+            let reaches = matches!(channel, Channel::ReachLeft | Channel::ReachRight);
+            if channel.is_joint() || *channel == Channel::Mouth || !(trigger.loops() || trigger.at_edge() && reaches) {
                 writeln!(text, "{} = [[0, 0], [0.5, {}, \"hit\"], [1, {last}]]", channel.name(), channel.most())
                     .expect("writing to a string works");
             }
@@ -2025,6 +2325,71 @@ mod tests {
             .map(|i| format!("[[parts]]\non = \"head\"\nfrom = [0, 0, 9]\nradius = 2\ncolor = \"#00000{i}\"\n"))
             .collect();
         assert!(wrong(&many).contains("6 different colors"));
+    }
+
+    #[test]
+    fn draws_in_ink_with_eggs_and_blades() {
+        let pet = pet(
+            r##"[look]
+ink = 0.4
+rim = 0
+shade = "#AA6622"
+[look.fluff]
+tail = 2.5
+[shape]
+body_length = 1.2
+socks = 0.5
+[mouth]
+fangs = false
+tongue = 1
+[[parts]]
+on = "head"
+shape = "egg"
+from = [4, -7, 16]
+size = [5, 10, 7]
+turn = [0, 0, 4]
+outline = true
+join = "lips"
+mirror = true
+[[parts]]
+on = "head"
+shape = "blade"
+from = [0, -20, 17]
+to = [8, -16, 11]
+tip = [8, -25, 11]
+radius = 0.8
+[[parts]]
+on = "chest"
+from = [9, 2, 3]
+to = [13, 1, -14]
+radius = 11
+tufts = 2
+"##,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((pet.rig.look.ink, pet.rig.parts.len()), (0.4, 3));
+    }
+
+    #[test]
+    fn refuses_parts_and_looks_that_do_not_go_together() {
+        let part = |more: &str| format!("[[parts]]\non = \"head\"\nfrom = [0, 0, 9]\n{more}\n");
+        let rings: String = (0..16).map(|_| part("radius = 2\noutline = true\nmirror = true")).collect();
+        for (more, says) in [
+            (part("shape = \"egg\"\nsize = [2, 2, 2]\nradius = 2"), "is an egg"),
+            (part("shape = \"egg\""), "size"),
+            (part("shape = \"blade\"\nto = [1, 1, 9]\nradius = 1"), "tip"),
+            (part("shape = \"cube\"\nradius = 1"), "cube"),
+            (part("shape = \"egg\"\nsize = [2, 2, 2]\ntufts = 2"), "tufts"),
+            (part("radius = 2\njoin = \"a\""), "outline = true"),
+            (part("radius = 2\nsize = [2, 2, 2]"), "is a stick"),
+            (rings, "separate outlines"),
+            ("[look]\nrim = 0\n".into(), "ink"),
+            ("[eyes]\nlid = 0.5\n".into(), "pupil"),
+            ("[eyes.brow]\nslant = 80\n".into(), "eyes.brow.slant is 80"),
+            ("[shape]\nbody_length = 2\n".into(), "body_length is 2"),
+        ] {
+            assert!(wrong(&more).contains(says), "no \"{says}\" in: {}", wrong(&more));
+        }
     }
 
     #[test]

@@ -14,8 +14,8 @@ use glam::{Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 pub const MAX_GROUPS: usize = 12;
-pub const MAX_PRIMS: usize = 80;
-pub const MAX_STROKES: usize = 176;
+pub const MAX_PRIMS: usize = 96;
+pub const MAX_STROKES: usize = 168;
 
 pub const GRP_ACTIVE: u32 = 1;
 pub const GRP_HEAD_ATTACHED: u32 = 2;
@@ -79,16 +79,23 @@ pub const GROUPS: usize = PART_COLORS + MAX_PART_COLORS;
 /// Set in the tag of what a pet has on top of the built-in skeleton.
 const EXTRA: u32 = 1 << 10;
 
+/// Where the number of the outline around a primitive is in its tag.
+const OUTLINE: u32 = 11;
+/// Set in the tag of a limb that is behind the body, and so in the shade.
+const FAR: u32 = 1 << 16;
+
 /// Set in the mask of a mark to keep it on the head, or on the body.
 const ON_SKULL: u32 = 1 << 16;
 const ON_BODY: u32 = 1 << 17;
 
 /// Continuous analytic SDF primitive evaluated by `figure.wgsl`:
-/// - `PRIM_CAPSULE`: `a = (ax, ay, az, ra)`, `b = (bx, by, bz, rb)`, `c = (0, 0, 0, tag)`
+/// - `PRIM_CAPSULE`: `a = (ax, ay, az, ra)`, `b = (bx, by, bz, rb)`, `c = (tufts, first, count, tag)`:
+///   how far tufts of fur stick out, which one is at `a`, and how many there are up to `b`
 /// - `PRIM_ELLIP`:   `a = (cx, cy, cz, max_r)`, `b = (mxx, mxy, myy, inv_pzz)`, `c = (pxz, pyz, pzz, tag)`
 /// - `PRIM_TRI`:     `a = (ax, ay, az, r_round)`, `b = (bx, by, bz, 0)`, `c = (cx, cy, cz, tag)`
 ///
-/// `tag` is the part, 16 times the kind, 64 times the color group, and `EXTRA`.
+/// `tag` is the part, 16 times the kind, 64 times the color group, `EXTRA`,
+/// the number of its outline and `FAR`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Prim {
@@ -130,8 +137,12 @@ impl Prim {
         self
     }
 
-    fn extra(mut self) -> Self {
-        self.c[3] = (self.tag() | EXTRA) as f32;
+    fn extra(self) -> Self {
+        self.tagged(EXTRA)
+    }
+
+    fn tagged(mut self, bits: u32) -> Self {
+        self.c[3] = (self.tag() | bits) as f32;
         self
     }
 }
@@ -190,6 +201,8 @@ pub struct Figure {
     /// The color of each group, and whether any of them is not just `fur`.
     pub tints: [Color; GROUPS],
     pub tinted: bool,
+    /// How far apart tufts of fur are.
+    pub tuft_spacing: f32,
     /// Whether there are solids besides the built-in ones.
     pub extras: bool,
     /// Whether the ears lie on the head, so that they need an edge there.
@@ -198,6 +211,11 @@ pub struct Figure {
     pub group_blend: [[f32; 4]; MAX_GROUPS],
     /// Per-group inner crease parameters: `(strength, z_min, z_max, other_exclude_mask)`.
     pub group_crease: [[f32; 4]; MAX_GROUPS],
+    /// Half the width of the ink line, how far tufts stick out at most, and
+    /// where the shade starts.
+    pub look: [f32; 4],
+    /// What the shade does to each color, and whether there is any.
+    pub shade: [f32; 4],
 }
 
 /// Shared uniform layout for WGSL and WebGL2 std140. All entries are vec4-aligned.
@@ -216,19 +234,22 @@ pub struct Scene {
     pads: [[f32; 4]; 4],
     group_blend: [[f32; 4]; MAX_GROUPS],
     group_crease: [[f32; 4]; MAX_GROUPS],
+    look: [f32; 4],
+    shade: [f32; 4],
     prims: [Prim; MAX_PRIMS],
     strokes: [Stroke; MAX_STROKES],
 }
 
 const _: () = {
     use std::mem::offset_of;
-    assert!(size_of::<Scene>() == 15936);
+    assert!(size_of::<Scene>() == 16224);
     assert!(offset_of!(Scene, tints) == 128);
     assert!(offset_of!(Scene, pads) == 384);
     assert!(offset_of!(Scene, group_blend) == 448);
     assert!(offset_of!(Scene, group_crease) == 640);
-    assert!(offset_of!(Scene, prims) == 832);
-    assert!(offset_of!(Scene, strokes) == 4672);
+    assert!(offset_of!(Scene, look) == 832);
+    assert!(offset_of!(Scene, prims) == 864);
+    assert!(offset_of!(Scene, strokes) == 5472);
 };
 
 /// Pack one draw in physical pixels. Desktop windows are square, browser canvases may not be.
@@ -254,6 +275,8 @@ pub fn pack_scene(figure: &Figure, origin: Vec2, unit: f32, width_px: f32, heigh
     }
     scene.group_blend = figure.group_blend;
     scene.group_crease = figure.group_crease;
+    scene.look = figure.look;
+    scene.shade = figure.shade;
     scene.prims[..prim_count].copy_from_slice(&figure.prims[..prim_count]);
     scene.strokes[..stroke_count].copy_from_slice(&figure.strokes[..stroke_count]);
     scene
@@ -646,6 +669,108 @@ impl Figure {
         self.group_blend[Part::Tail as usize] = [1.0, 5.0, 1.0, GRP_ACTIVE as f32];
     }
 
+    /// Draws all of it the way `rig.look` says. Comes last, when all solids are
+    /// there and the groups are set up.
+    fn dress(&mut self, rig: &Rig) {
+        let look = &rig.look;
+        self.outline_w = look.rim * self.outline_w / pet::Look::default().rim;
+        let longest = rig.parts.iter().map(|p| p.tufts).fold(look.fluff.most(), f32::max);
+        self.look = [look.ink, longest, 1.9 * look.shade_amount - 1.0, look.fluff.spacing()];
+        if let Some(Hex(shade)) = look.shade {
+            let of = |i: usize| (shade[i] / self.fur[i].max(0.02)).min(1.0);
+            self.shade = [of(0), of(1), of(2), 1.0];
+            self.shade_far_legs();
+        }
+        if longest > 0.0 {
+            self.fluff(rig);
+        }
+        if look.ink > 0.0 {
+            for p in self.prims.iter_mut().filter(|p| p.tag() >> 6 & 15 == PAWS as u32) {
+                // Its round end would sink into the leg, and the edge of the color blur.
+                p.a[2] += 3.0;
+                p.b[2] += 3.0;
+            }
+            // An ink line goes all along an edge, so any step in depth has one.
+            for (group, crease) in self.group_crease.iter_mut().enumerate() {
+                let flags = self.group_blend[group][3] as u32;
+                let melts = rig.morphology == Morphology::Blob && crease[0] == 0.0;
+                if flags & GRP_ACTIVE == 0 || melts {
+                    continue;
+                }
+                let faded = if group == Part::Body as usize { 1.0 - smooth(0.45, 0.85, self.ball) } else { 1.0 };
+                let strength = if crease[0] > 0.0 { crease[0].max(0.02) / 0.84 } else { faded };
+                let mask = if crease[3] > 0.0 { crease[3] } else { (1u32 << group) as f32 };
+                *crease = [strength.min(1.0), 0.8, 2.8, mask];
+            }
+        }
+    }
+
+    /// The legs on the side of the body that is turned away.
+    fn shade_far_legs(&mut self) {
+        let first = |prims: &[Prim], part: Part| prims.iter().find(|p| p.tag() & 15 == part as u32).map(|p| p.a[2]);
+        for (left, right) in [(Part::LegFL, Part::LegFR), (Part::LegBL, Part::LegBR)] {
+            let (Some(l), Some(r)) = (first(&self.prims, left), first(&self.prims, right)) else { continue };
+            if (l - r).abs() < 5.0 {
+                continue;
+            }
+            let far = if l < r { left } else { right } as u32;
+            for p in self.prims.iter_mut().filter(|p| p.tag() & 15 == far) {
+                *p = p.tagged(FAR);
+            }
+        }
+    }
+
+    /// Gives the fur its tufts. They point away from the head and down the legs,
+    /// and are counted along the bones, so that they stay where they are on them.
+    fn fluff(&mut self, rig: &Rig) {
+        let fluff = &rig.look.fluff;
+        let spacing = fluff.spacing();
+        // The one before: its number, part and end, and the count of tufts there.
+        let mut last: Option<(usize, u32, [f32; 4], f32)> = None;
+        let mut socked = false;
+        for i in 0..self.prims.len() {
+            let p = &mut self.prims[i];
+            let tag = p.tag();
+            if p.kind() != 0 || tag & EXTRA != 0 {
+                continue;
+            }
+            let part = tag & 15;
+            let paw = tag >> 6 & 15 == PAWS as u32;
+            if paw {
+                // Only the top of a sock has points.
+                if !socked && fluff.paws > 0.0 {
+                    [p.c[0], p.c[1], p.c[2]] = [32.0 + fluff.paws, 0.0, 1.0];
+                }
+                (socked, last) = (true, None);
+                continue;
+            }
+            socked = false;
+            let (size, long) = match part {
+                0 => (fluff.body, 8.5 * rig.shape.body_length),
+                4..=7 => (fluff.legs, 10.5 * rig.shape.leg_length),
+                8 => (fluff.tail, pose::TAIL_LENGTH * rig.tail.length / pose::TAIL as f32),
+                _ => (0.0, 1.0),
+            };
+            if size <= 0.0 {
+                last = None;
+                continue;
+            }
+            // The spine goes toward the head, and its fur the other way.
+            let along = if part == 0 { -1.0 } else { 1.0 };
+            let count = along * long / spacing;
+            let from = match last {
+                Some((_, before, end, at)) if before == part && end == p.a => at,
+                _ => part as f32 * 11.0,
+            };
+            let goes_on = last.filter(|(_, before, end, _)| *before == part && *end == p.a);
+            [p.c[0], p.c[1], p.c[2]] = [size + if goes_on.is_some() { 8.0 } else { 0.0 }, from, count];
+            last = Some((i, part, p.b, from + count));
+            if let Some((before, ..)) = goes_on {
+                self.prims[before].c[0] += 16.0;
+            }
+        }
+    }
+
     fn push_prim(&mut self, p: Prim) {
         if self.prims.len() < MAX_PRIMS {
             self.prims.push(p);
@@ -830,6 +955,7 @@ impl Figure {
         }
         self.tinted = self.tints.iter().any(|t| *t != fur);
         self.extras = !parts.is_empty();
+        self.tuft_spacing = rig.look.fluff.spacing();
     }
 
     /// The group that has the color of `part`: the one it sits on without one.
@@ -991,6 +1117,7 @@ impl Figure {
         // Crouch factor `g` modulates leg-to-body smooth fusion in the shader.
         fig.crouch_g = (1.0 - smooth(17.0, 24.0, pose.pelvis.y)) * (1.0 - smooth(0.2, 0.6, wrap(space.roll).abs()));
         fig.configure_quadruped_groups();
+        fig.dress(rig);
 
         // 7. Surface marks (curved LEAF tabby stripes, painted marks, eyes, mouth, forehead spinner).
         if let Some(Hex(color)) = rig.colors.stripe {
@@ -1164,7 +1291,8 @@ impl Figure {
             let toe = make_capsule(paw_w, r_paw, toe_w, r_toe, leg_parts[i]);
             if rig.colors.paws.is_some() {
                 // A sock over the ankle, only just wider than what is in it.
-                let (ankle, r) = (knee_w.lerp(paw_w, 0.62), mix(r_knee, r_paw, 0.62) + 0.25);
+                let low = 1.0 - 0.38 * rig.shape.socks;
+                let (ankle, r) = (knee_w.lerp(paw_w, low), mix(r_knee, r_paw, low) + 0.25);
                 self.push_prim(make_capsule(ankle, r, paw_w, r_paw + 0.25, leg_parts[i]).colored(PAWS).over());
                 self.push_prim(toe.colored(PAWS).over());
             } else {
@@ -1228,6 +1356,8 @@ impl Figure {
         foreground: bool,
         place: impl Fn(Bone, Vec3) -> (Vec3, Part, usize),
     ) {
+        let mut outline = 0;
+        let mut joined: Vec<(&str, u32)> = vec![];
         for part in parts {
             if part.foreground != foreground {
                 continue;
@@ -1262,6 +1392,13 @@ impl Figure {
             }
             scale = scale.min(3.);
             let pivot = Vec3::from(part.from);
+            let shared = part.join.as_deref().map(|name| {
+                joined.iter().find(|(n, _)| *n == name).map(|(_, id)| *id).unwrap_or_else(|| {
+                    outline += 1;
+                    joined.push((name, outline));
+                    outline
+                })
+            });
             for side in if part.mirror { &[1.0, -1.0][..] } else { &[1.0] } {
                 let at = |p: [f32; 3]| {
                     let v = rot_z(rot_y(rot_x((Vec3::from(p) - pivot) * scale, angles.x), angles.y), angles.z)
@@ -1279,8 +1416,35 @@ impl Figure {
                     self.push_stroke(stroke(seen_world(from), r, seen_world(to), s, color.into(), opacity.min(1.), 0));
                     continue;
                 }
-                let prim = make_capsule(from, r, to, s, on);
-                self.push_prim(prim.colored(group).extra());
+                let line = match shared {
+                    Some(id) => id,
+                    None if part.outline => {
+                        outline += 1;
+                        outline
+                    }
+                    None => 0,
+                };
+                let prim = match part.shape {
+                    pet::PartShape::Stick => {
+                        let mut stick = make_capsule(from, r, to, s, on);
+                        if part.tufts > 0.0 {
+                            let count = from.distance(to) / self.tuft_spacing;
+                            let first = part.from[2] + part.from[1] + if *side > 0.0 { 0.0 } else { 17.0 };
+                            [stick.c[0], stick.c[1], stick.c[2]] = [part.tufts * scale, first.abs(), count.max(0.05)];
+                        }
+                        stick
+                    }
+                    pet::PartShape::Blade => make_tri(from, to, part.tip.map_or(from, |tip| at(tip).0), r, on),
+                    pet::PartShape::Egg => {
+                        let [x, y, z] = part.turn.map(f32::to_radians);
+                        let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| {
+                            let v = rot_z(rot_y(rot_x(v, x), y), z);
+                            (at((pivot + v).into()).0 - from).normalize_or_zero()
+                        });
+                        make_ellipsoid(from, axes, Vec3::from(part.size.unwrap_or([1.0; 3])) * scale, on)
+                    }
+                };
+                self.push_prim(prim.colored(group).extra().tagged(line.min(pet::MAX_OUTLINES as u32) << OUTLINE));
             }
         }
     }
@@ -1459,6 +1623,56 @@ impl Figure {
         }
     }
 
+    /// An eye that a straight lid comes down over, with a line along it. `open`
+    /// goes on past 1, where the lid is off the eye altogether.
+    fn lidded_eye(&mut self, spot: &Spot, r: Vec2, open: f32, rig: &Rig, pupil: [f32; 3], alpha: f32) {
+        let (eyes, colors) = (&rig.eyes, &rig.colors);
+        let (Hex(eye), Hex(lid), Some(Hex(dark))) = (colors.eye, colors.lid, colors.pupil) else { return };
+        let [px, py, pupil] = pupil;
+        let resting = 1.0 - 2.0 * eyes.lid;
+        let cut = if open > 1.0 { mix(resting, 1.25, (open - 1.0) * 1.6) } else { mix(-1.0, resting, open) };
+        let lean = spot.az.signum() * eyes.slant.to_radians().tan() * mix(1.0, 0.25, smooth(1.0, 1.7, open));
+        let mask = Part::Skull.bit();
+        // A pupil looks out from under its lid, and is not hidden by it.
+        let py = py.min(cut * r.y + lean * px - 0.25 * r.x * pupil);
+        // In the disc's own frame: where its lid is above its middle, and how steep.
+        let under = |mid: Vec2, half: Vec2| {
+            let at = (cut * r.y + lean * mid.x - mid.y) / half.y;
+            (at, lean * half.x / half.y)
+        };
+        let shut = open < 0.14;
+        let line = eyes.line.max(0.45);
+        if !shut {
+            let discs = [
+                (Vec2::ZERO, r + eyes.line, lid),
+                (Vec2::ZERO, r, eye),
+                (vec2(px, py), Vec2::splat(r.x * pupil), dark),
+                (vec2(px - 0.32 * r.x * pupil, py + 0.34 * r.x * pupil), Vec2::splat(0.22 * r.x * eyes.glint), WHITE),
+            ];
+            for (i, (mid, half, color)) in discs.into_iter().enumerate() {
+                let (at, steep) = under(mid, half);
+                if at + steep.abs() <= -1.0 || half.x < 0.05 || i == 0 && eyes.line == 0.0 {
+                    continue;
+                }
+                let place = spot.seen(mid.x, mid.y);
+                let (wide, tall) = (spot.seen(mid.x + half.x, mid.y) - place, spot.seen(mid.x, mid.y + half.y) - place);
+                self.ellipse([DISC, clipped(at, steep)], [place, wide, tall], color, alpha, mask);
+            }
+        }
+        if cut < 1.0 {
+            // Where the lid meets the rim of the eye on both sides.
+            let level = if shut { -0.2 } else { cut };
+            let slope = lean * r.x / r.y;
+            let reach = (1.0 + slope * slope - level * level).max(0.0).sqrt();
+            let [a, b] = [-1.0, 1.0].map(|side| {
+                let x = (side * reach - level * slope) / (1.0 + slope * slope);
+                let x = if shut { side * 0.95 } else { x };
+                spot.seen(x * r.x * 1.12, (level + slope * x) * r.y)
+            });
+            self.push_stroke(stroke(a, line, b, line, lid, alpha, mask));
+        }
+    }
+
     fn face(&mut self, cat: &Cat, head: &HeadFrame, rig: &Rig) {
         let colors = &rig.colors;
         let (Hex(eye), Hex(lid)) = (colors.eye, colors.lid);
@@ -1466,10 +1680,15 @@ impl Figure {
         let happy = cat.pose.eye_happy > 0.5 || cat.purr > 0.5 || cat.meow.is_some();
         let asleep = cat.sleep > 0.55 || cat.ball > 0.7;
         let size = rig.eyes.size;
-        let r_eye = 5.6 * HEAD_SCALE * size; // 4.48
+        let bigger = (1.0 + cat.pose.eye_size).max(0.2);
+        let r_eye = 5.6 * HEAD_SCALE * size * bigger; // 4.48
+        let tall = rig.eyes.height;
+        let lidded = rig.eyes.lid > 0.0 || rig.eyes.slant != 0.0;
+        let pupil_size = (rig.eyes.pupil * (1.0 + cat.pose.pupil_size)).clamp(0.05, 1.0);
 
         for sx in [1.0f32, -1.0] {
-            let open = (cat.pose.eye_open + cat.pose.eye_delta[usize::from(sx < 0.)]).clamp(0.06, 1.18);
+            let open = (cat.pose.eye_open + cat.pose.eye_delta[usize::from(sx < 0.)])
+                .clamp(0.06, if lidded { 2.0 } else { 1.18 });
             let gaze = if colors.pupil.is_none() { cat.pose.look * 0.09 } else { Vec2::ZERO };
             let spot = head.spot(sx, 0.485 * rig.eyes.spread + sx * gaze.x, 0.12 + rig.eyes.up.to_radians() + gaze.y);
             let n_z = spot.faces();
@@ -1513,18 +1732,34 @@ impl Figure {
                     }
                     prev = Some(pt);
                 }
+            } else if lidded && colors.pupil.is_some() {
+                let look = vec2(cat.pose.look.x * 1.45, cat.pose.look.y * 1.25 * tall) * size;
+                let r = vec2(r_eye, r_eye * tall);
+                self.lidded_eye(&spot, r, open, rig, [look.x, look.y, pupil_size], alpha);
             } else if let Some(Hex(pupil)) = colors.pupil {
-                self.skull_disc(&spot, Vec2::ZERO, vec2(r_eye, r_eye * open), eye, alpha);
+                if rig.eyes.line > 0.0 {
+                    let r = vec2(r_eye, r_eye * open * tall) + rig.eyes.line;
+                    self.skull_disc(&spot, Vec2::ZERO, r, lid, alpha);
+                }
+                self.skull_disc(&spot, Vec2::ZERO, vec2(r_eye, r_eye * open * tall), eye, alpha);
                 let px = cat.pose.look.x * 1.45 * size;
                 let py = cat.pose.look.y * 1.25 * size;
-                self.skull_disc(&spot, vec2(px, py), vec2(r_eye * 0.72, r_eye * 0.72 * open), pupil, alpha);
-                if open > 0.45 {
+                self.skull_disc(&spot, vec2(px, py), vec2(r_eye, r_eye * open) * pupil_size, pupil, alpha);
+                if open > 0.45 && rig.eyes.glint > 0.0 {
                     let glint = spot.seen(px - 0.9 * size, py + size) + Vec3::Z;
-                    let r = 0.95 * size;
+                    let r = 0.95 * size * rig.eyes.glint;
                     self.ellipse([DISC, 0.0], [glint, Vec3::X * r, Vec3::Y * r], WHITE, alpha, Part::Skull.bit());
                 }
             } else {
-                self.skull_ring(&spot, vec2(r_eye, r_eye * open), stroke_w * 0.55, eye, alpha);
+                self.skull_ring(&spot, vec2(r_eye, r_eye * open * tall), stroke_w * 0.55, eye, alpha);
+            }
+
+            if let Some(brow) = &rig.eyes.brow {
+                let Hex(color) = brow.color.unwrap_or(colors.lid);
+                let (up, half) = (brow.up + cat.pose.brow_up, brow.length / 2.0);
+                let rise = sx * (brow.slant.to_radians() + cat.pose.brow_slant).tan() * half;
+                let [a, b] = [-1.0, 1.0].map(|side| spot.seen(side * half, up + side * rise));
+                self.push_stroke(stroke(a, brow.width, b, brow.width, color, alpha, Part::Skull.bit()));
             }
         }
 
@@ -1536,8 +1771,10 @@ impl Figure {
             let size = rig.mouth.size;
             spot.lift = vec3(0.0, rig.mouth.up, rig.mouth.forward);
             self.skull_disc(&spot, Vec2::ZERO, vec2(3.2, 3.6 * mouth) * size, colors.mouth.0, 1.0);
-            self.skull_disc(&spot, vec2(0.0, -1.2 * mouth) * size, vec2(2.2, 1.8 * mouth) * size, TONGUE, 1.0);
-            if mouth > 0.35 {
+            let out = rig.mouth.tongue * mouth;
+            let (low, long) = (-1.2 * mouth - 1.6 * out, 1.8 * mouth + 2.2 * out);
+            self.skull_disc(&spot, vec2(0.0, low) * size, vec2(2.2, long) * size, TONGUE, 1.0);
+            if mouth > 0.35 && rig.mouth.fangs {
                 for sx in [-1.5f32, 1.5] {
                     let a = spot.seen(sx * size, 2.2 * mouth * size);
                     let b = spot.seen(sx * 0.85 * size, 0.5 * mouth * size);
@@ -1825,6 +2062,7 @@ impl Figure {
         if rig.beak_style() != BeakStyle::None {
             fig.configure_beak_group(1.0);
         }
+        fig.dress(rig);
         fig
     }
 
@@ -2447,8 +2685,10 @@ impl Figure {
         for s in &self.strokes {
             let kind = s.more[0];
             if kind == 1.0 || kind == 3.0 {
-                let rx = s.b[0].abs() + s.b[2].abs() + s.a[3].abs() + 2.5;
-                let ry = s.b[1].abs() + s.b[3].abs() + s.a[3].abs() + 2.5;
+                // A disc has its lid there, not a width.
+                let more = if kind == 3.0 { s.a[3].abs() } else { 0.0 } + 2.5;
+                let rx = s.b[0].abs() + s.b[2].abs() + more;
+                let ry = s.b[1].abs() + s.b[3].abs() + more;
                 expand(s.a[0] - rx, s.a[1] - ry, s.a[0] + rx, s.a[1] + ry);
             } else if kind == 2.0 {
                 let r = s.a[3].abs() * 1.25 + 2.5;
@@ -2469,6 +2709,12 @@ impl Figure {
 /// How dark the ground under `cat` is.
 fn shadow_alpha(cat: &Cat) -> f32 {
     0.14 * cat.pose.shadow_alpha.max(0.0) * cat.edge_shadow_fade() * if cat.is_settled_in_nest() { 0.45 } else { 1.0 }
+}
+
+/// Says in one number where a disc is cut off, in units of its radius above its
+/// middle, and how steeply, for the shader to take apart again. Never 0.
+fn clipped(at: f32, steep: f32) -> f32 {
+    ((steep.clamp(-2.0, 2.0) + 2.0) * 64.0).floor() * 4.0 + 1.0 + (at.clamp(-3.0, 3.0) + 3.0) / 3.0
 }
 
 fn shade(c: Color, f: f32) -> Color {
@@ -2757,6 +3003,66 @@ mod tests {
         );
     }
 
+    /// The shaders read the same bytes, in the window and in a browser.
+    #[test]
+    fn the_browser_reads_the_same_scene() {
+        let glsl = include_str!("../web/src/engine/figureShader.ts");
+        let wgsl = include_str!("figure.wgsl");
+        assert!(size_of::<Scene>() <= 16384, "more than a uniform buffer always holds");
+        assert!(glsl.contains(&format!("SCENE_BYTE_LENGTH = {};", size_of::<Scene>())));
+        for (glsl_has, wgsl_has) in [
+            (format!("Prim prims[{MAX_PRIMS}];"), format!("array<Prim, {MAX_PRIMS}>")),
+            (format!("Stroke strokes[{MAX_STROKES}];"), format!("array<Stroke, {MAX_STROKES}>")),
+        ] {
+            assert!(glsl.contains(&glsl_has) && wgsl.contains(&wgsl_has), "{glsl_has} {wgsl_has}");
+        }
+    }
+
+    fn drawn(more: &str) -> (Pet, Figure) {
+        let colors = "[colors]\nfur='#EE8E35'\nline='#713619'\neye='#FFFFFF'\nlid='#102030'\npupil='#000000'\n";
+        let pet = Pet::from_toml("test", &format!("format = 1\nname = 'Test'\n{colors}{more}"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let figure = Figure::of(&Cat::facing_viewer(pet.manner.clone()), rig(&pet));
+        (pet, figure)
+    }
+
+    /// How much lower the inner ends of the brows are, which have a color of their own.
+    fn frown(more: &str) -> f32 {
+        let (_, figure) = drawn(more);
+        let brows: Vec<_> = figure.strokes.iter().filter(|s| s.color[2] > 0.99 && s.color[0] < 0.01).collect();
+        assert_eq!(brows.len(), 2);
+        brows
+            .iter()
+            .map(|s| if s.a[0].abs() < s.b[0].abs() { s.a[1] - s.b[1] } else { s.b[1] - s.a[1] })
+            .sum()
+    }
+
+    #[test]
+    fn brows_frown_with_a_slant_and_plead_against_it() {
+        let slanted = |by: i32| frown(&format!("[eyes.brow]\nslant = {by}\ncolor = '#0000FF'\n"));
+        assert!(slanted(20) > 1.0 && slanted(-20) < -1.0, "{} {}", slanted(20), slanted(-20));
+    }
+
+    #[test]
+    fn a_lid_hides_a_part_of_the_eye() {
+        let lids = |more: &str| {
+            let (_, figure) = drawn(more);
+            figure.strokes.iter().filter(|s| s.more[0] == DISC && s.a[3] > 0.0).count()
+        };
+        assert_eq!(lids(""), 0);
+        assert!(lids("[eyes]\nlid = 0.5\n") > 0);
+    }
+
+    #[test]
+    fn looks_like_it_always_did_unless_told_otherwise() {
+        let (_, figure) = drawn("");
+        assert_eq!((figure.look[0], figure.look[1], figure.shade[3]), (0.0, 0.0, 0.0));
+        assert!(figure.prims.iter().all(|p| p.c[3] as u32 >> 4 & 3 != PRIM_CAPSULE as u32 || p.c[0] == 0.0));
+        let (_, figure) = drawn("[look]\nink = 0.4\nshade = '#AA6622'\n[look.fluff]\nbody = 2\ntail = 3\n");
+        assert_eq!((figure.look[0], figure.look[1], figure.shade[3]), (0.4, 3.0, 1.0));
+        assert!(figure.prims.iter().any(|p| p.c[0] > 0.0));
+    }
+
     fn assert_valid(fig: &Figure, label: &str) {
         assert!(!fig.prims.is_empty(), "{label}: no primitives");
         assert!(fig.prims.len() <= MAX_PRIMS, "{label}: {} prims", fig.prims.len());
@@ -2884,6 +3190,8 @@ mod tests {
             let pet = Pet::from_toml("busy", &busiest(ears)).unwrap_or_else(|e| panic!("{e}"));
             assert_all_valid(rig(&pet), &pet.manner);
         }
+        let bond = Pet::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("pets/bond-rig")).unwrap();
+        assert_all_valid(rig(&bond), &bond.manner);
         let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/pets");
         for folder in fs::read_dir(examples).expect("there are examples") {
             let path = folder.expect("it can be read").path();
@@ -2902,6 +3210,27 @@ mod tests {
         }
         let dot = Figure::dot();
         assert!(dot.prims.is_empty() && dot.strokes.len() == 2);
+    }
+
+    #[test]
+    fn every_skeleton_has_room_for_all_the_parts_there_may_be() {
+        let parts: String = (0..crate::pet::MAX_PARTS / 2)
+            .map(|i| format!("[[parts]]\non='chest'\nfrom=[4,{i},9]\nto=[8,{i},12]\nradius=2\ntufts=2\nmirror=true\n"))
+            .collect();
+        for more in [
+            "'quadruped'\n",
+            "'biped'\n[arms]\nstyle='arm'\n[wings]\nstyle='feathered'\n[beak]\nstyle='long'\n",
+            "'avian'\n[arms]\nstyle='arm'\n[beak]\nstyle='hooked'\n",
+            "'blob'\n[arms]\nstyle='nub'\n[wings]\nstyle='bat'\n[beak]\nstyle='long'\n",
+        ] {
+            let (kind, more) = more.split_once('\n').unwrap();
+            let text = format!(
+                "format=2\nmorphology={kind}\nname='Full'\n[colors]\nfur='#EE8E35'\nline='#713619'\neye='#FFFFFF'\nlid='#102030'\npaws='#FFFFFF'\n{more}{parts}"
+            );
+            let pet = Pet::from_toml("full", &text).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let figure = Figure::of(&Cat::facing_viewer(pet.manner.clone()), rig(&pet));
+            assert!(!figure.overflowed, "{kind}: {} prims, {} strokes", figure.prims.len(), figure.strokes.len());
+        }
     }
 
     #[test]

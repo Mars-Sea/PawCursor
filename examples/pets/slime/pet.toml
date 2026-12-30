@@ -118,3 +118,72 @@ effect = "hearts"
 wobble_x = [[0, 0], [0.18, 12], [0.38, -12], [0.58, 10], [0.78, -8], [1, 0]]
 squash = [[0, 0], [0.2, -0.16], [0.4, 0.14], [0.6, -0.14], [0.8, 0.10], [1, 0]]
 eye_happy = [[0, 0], [0.1, 1], [0.9, 1], [1, 0]]
+
+# Its face stays on the side where one can see it.
+[poses.wall]
+head_yaw = 58
+
+[poses.ceiling]
+head_yaw = 58
+
+# Pulls itself along walls and ceilings like a slug, front first.
+[[actions]]
+on = "wall_move"
+
+[actions.tracks]
+squash = [[0, -0.12], [0.35, 0.1], [0.6, -0.04], [1, -0.12]]
+wobble_z = [[0, -7], [0.4, 11], [0.7, 4], [1, -7]]
+
+[[actions]]
+on = "ceiling_move"
+
+[actions.tracks]
+chest_y = [[0, 2], [0.35, 10], [0.6, 4], [1, 2]]
+wobble_z = [[0, 7], [0.4, -9], [0.7, -3], [1, 7]]
+
+# Loses its grip, oozes down the wall half asleep, and snaps back up.
+[[actions]]
+on = "wall_idle"
+seconds = 3.2
+every = [1, 2.6]
+
+[actions.tracks]
+wobble_z = [[0, 0], [0.55, -11], [0.68, -12], [0.76, 10, "hit"], [0.85, -6], [0.93, 3], [1, 0]]
+chest_z = [[0, 0], [0.55, -11], [0.68, -12], [0.76, 6], [0.85, -3], [1, 0]]
+squash = [[0, 0], [0.55, -0.06], [0.68, -0.08], [0.76, 0.18], [0.85, -0.1], [0.93, 0.04], [1, 0]]
+head_roll = [[0, 0], [0.55, -14], [0.68, -14], [0.76, 8], [1, 0]]
+eye_open = [[0, 0], [0.2, -0.2], [0.55, -0.72], [0.68, -0.72], [0.74, 0.15], [0.9, 0.15], [1, 0]]
+
+# Hangs down from the top in a long drop, until it springs back.
+[[actions]]
+on = "ceiling_idle"
+seconds = 3
+every = [1, 2.6]
+
+[actions.tracks]
+squash = [[0, 0], [0.12, -0.08], [0.5, 0.16], [0.64, 0.18], [0.72, -0.2, "hit"], [0.81, 0.12], [0.9, -0.05], [1, 0]]
+chest_y = [[0, 0], [0.12, -2], [0.5, 23], [0.64, 25], [0.72, -4], [0.81, 7], [0.9, -2], [1, 0]]
+wobble_x = [[0, 0], [0.3, 4], [0.45, -5], [0.6, 5], [0.72, 0], [0.8, 6], [0.9, -4], [1, 0]]
+eye_open = [[0, 0], [0.3, 0.15], [0.9, 0.15], [1, 0]]
+
+# Melts into a puddle on the bottom edge, and pops up again.
+[[actions]]
+on = "floor_idle"
+seconds = 2.6
+every = [0.9, 2.6]
+
+[actions.tracks]
+squash = [[0, 0], [0.3, -0.25], [0.62, -0.25], [0.72, 0.2, "hit"], [0.82, -0.12], [0.91, 0.05], [1, 0]]
+chest_y = [[0, 0], [0.3, -4], [0.62, -4], [0.72, 9], [0.82, -3], [1, 0]]
+jump = [[0, 0], [0.64, 0], [0.73, 11], [0.82, 0], [1, 0]]
+eye_happy = [[0, 0], [0.3, 1], [0.6, 1], [0.68, 0], [1, 0]]
+
+# Splats against the edge.
+[[actions]]
+on = "edge_enter"
+seconds = 0.7
+effect = "ripple"
+
+[actions.tracks]
+squash = [[0, 0], [0.14, -0.25, "hit"], [0.4, 0.14], [0.64, -0.08], [1, 0]]
+wobble_z = [[0, 0], [0.18, 9], [0.44, -8], [0.7, 4], [1, 0]]

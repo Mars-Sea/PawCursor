@@ -7,16 +7,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 const iconDir = path.join(root, 'assets', 'icon');
-const macSvg = path.join(iconDir, 'app-icon-mac.svg');
-const winSvg = path.join(root, 'web', 'public', 'favicon.svg');
-
+// Use the transparent 1024px master directly. Quick Look flattens SVG previews onto white.
+const master = path.join(iconDir, 'pawcursor.png');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pawcursor-icons-'));
-
-function rasterizeSvg(svgPath, size, outPng) {
-  execFileSync('qlmanage', ['-t', '-s', String(size), '-o', tmp, svgPath], { stdio: 'pipe' });
-  const produced = path.join(tmp, `${path.basename(svgPath)}.png`);
-  fs.copyFileSync(produced, outPng);
-}
 
 function resizePng(srcPng, size, dstPng) {
   execFileSync('sips', ['-z', String(size), String(size), srcPng, '--out', dstPng], { stdio: 'pipe' });
@@ -55,8 +48,6 @@ function buildIco(pngBuffers) {
 }
 
 // 1. Build macOS AppIcon.icns via iconutil
-const macBase = path.join(tmp, 'mac-1024.png');
-rasterizeSvg(macSvg, 1024, macBase);
 const iconsetDir = path.join(tmp, 'AppIcon.iconset');
 fs.mkdirSync(iconsetDir, { recursive: true });
 
@@ -75,38 +66,30 @@ const macSizes = [
 
 for (const [name, size] of macSizes) {
   const dst = path.join(iconsetDir, name);
-  if (size === 1024) fs.copyFileSync(macBase, dst);
-  else resizePng(macBase, size, dst);
+  if (size === 1024) fs.copyFileSync(master, dst);
+  else resizePng(master, size, dst);
 }
 
 const icnsOut = path.join(iconDir, 'AppIcon.icns');
 execFileSync('iconutil', ['-c', 'icns', iconsetDir, '-o', icnsOut], { stdio: 'inherit' });
 
 // 2. Build Windows multi-resolution app.ico (16..256 PNG-in-ICO)
-const winBase = path.join(tmp, 'win-256.png');
-rasterizeSvg(winSvg, 256, winBase);
-const winSizes = [16, 24, 32, 48, 64, 128, 256];
+const winSizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 const winPngs = winSizes.map((size) => {
   const dst = path.join(tmp, `win-${size}.png`);
-  if (size === 256) fs.copyFileSync(winBase, dst);
-  else resizePng(winBase, size, dst);
-  return fs.readFileSync(dst);
+  resizePng(master, size, dst);
+  const png = fs.readFileSync(dst);
+  if (png[25] !== 6) throw new Error(`Expected RGBA PNG at ${size}px`);
+  return png;
 });
 const icoOut = path.join(iconDir, 'app.ico');
 fs.writeFileSync(icoOut, buildIco(winPngs));
 
-// 3. Export Linux desktop icon PNG (256x256, transparent background)
+// 3. Reuse the 256px Windows frame for Linux.
 const linuxPngOut = path.join(iconDir, 'pawcursor-256.png');
-fs.copyFileSync(winBase, linuxPngOut);
-
-// 4. Refresh Web PNG favicons (64x64 favicon.png & 180x180 apple-touch-icon.png)
-const webPublic = path.join(root, 'web', 'public');
-const webFaviconPng = path.join(webPublic, 'favicon.png');
-const webAppleTouchPng = path.join(webPublic, 'apple-touch-icon.png');
-resizePng(winBase, 64, webFaviconPng);
-resizePng(macBase, 180, webAppleTouchPng);
+fs.writeFileSync(linuxPngOut, winPngs[winSizes.indexOf(256)]);
 
 fs.rmSync(tmp, { recursive: true, force: true });
-console.log(
-  `Generated:\n  ${icnsOut} (${fs.statSync(icnsOut).size} bytes)\n  ${icoOut} (${fs.statSync(icoOut).size} bytes)\n  ${linuxPngOut} (${fs.statSync(linuxPngOut).size} bytes)\n  ${webFaviconPng} (${fs.statSync(webFaviconPng).size} bytes)\n  ${webAppleTouchPng} (${fs.statSync(webAppleTouchPng).size} bytes)`,
-);
+for (const file of [icnsOut, icoOut, linuxPngOut]) {
+  console.log(`Generated ${file} (${fs.statSync(file).size} bytes)`);
+}

@@ -40,6 +40,8 @@ macOS、Windows 和 Linux（PipeWire / PulseAudio）会读取默认输出设备�
 
 可以为每只宠物设计点击、连点、拖动、滚动、加载、音量、休息和回窝时的反应。骨骼包用 `[[actions]]` 编排动作和附件，用 `[responses]` 继承、替换、叠加或关闭事件表现，还能调整跟随距离、步态、小习惯，以及定制窝、道具、特效和内置音效。旧版 `format = 1` 骨骼包无需迁移。
 
+屏幕四周也归每只宠物自己发挥：爬墙、倒爬、黏附、悬停或者不离地，再加上各自在墙边、屏幕顶端和底边的动作（`wall_idle`、`ceiling_idle`、`floor_idle` 等）。比如黑猫会从顶边倒垂下来，柴犬会扒着墙站起来张望，史莱姆会滴成长长一滴再弹回去。
+
 ## 宠物
 
 宠物是一个只含纯数据 `pet.toml` 的文件夹，没有代码。统一采用 **2.5D 程序化 SDF 骨骼动画引擎**（240Hz 关节弹簧 + 数据驱动 12 组 SDF 着色器），支持多种骨骼形态：
@@ -74,7 +76,7 @@ macOS、Windows 和 Linux（PipeWire / PulseAudio）会读取默认输出设备�
 
 ## 用 AI 做宠物
 
-程序里带一份完整的提示词。它教 AI 先问清想要什么，再写宠物、跑检查、生成预览图并自己看图修改，最后安装；没有命令权限时也能只输出一份完整的 `pet.toml` 让用户手动放进去。
+程序里带一份完整的提示词。它教 AI 先问清想要什么，再写宠物、照设计图量比例、跑检查、生成并排对比图并自己看图修改，最后安装；没有命令权限时也能只输出一份完整的 `pet.toml` 让用户手动放进去。
 
 三种用法：
 
@@ -108,9 +110,10 @@ macOS、Windows 和 Linux（PipeWire / PulseAudio）会读取默认输出设备�
 | 选项 | 作用 |
 |---|---|
 | `--pets` | 列出内置和已安装的宠物，坏掉的会标出来 |
-| `--simulate PET SCENARIO` | 用模拟输入查看触发和播放时间线，可选 `idle`、`sleep-cycle`、`rapid-click`、`drag`、`nest`、`interactions`，最长 180 秒 |
+| `--simulate PET SCENARIO` | 用模拟输入查看触发和播放时间线，可选 `idle`、`sleep-cycle`、`rapid-click`、`drag`、`nest`、`edges`、`interactions`，最长 180 秒 |
 | `--check PET` | 检查宠物；写错的字段名、颜色格式或 TOML 语法直接指出位置，其余取值问题一次列全 |
-| `--preview PET OUT.png [ACTION]` | 把宠物画成一张总览图（含专属窝），单独看窝（传 `nest`）、预览音量反馈（传 `volume`，宠物自定义动作优先），或看某个动作的过程（触发名，或它在文件里的序号，从 1 数起） |
+| `--preview PET OUT.png [ACTION]` | 把宠物画成一张总览图（含专属窝），单独看窝（传 `nest`）、看它在屏幕四边的样子（传 `edges`）、预览音量反馈（传 `volume`，宠物自定义动作优先），或看某个动作的过程（触发名，或它在文件里的序号，从 1 数起） |
+| `--compare PET DESIGN.png OUT.png` | 把设计图和宠物的正面、坐、站、侧面、跑步画在一张图里，末行是桌面上的真实大小，方便对照修改。设计图要 PNG |
 | `--install PET` | 检查后复制到 pets 文件夹，已有同名宠物则更新 |
 | `--install-skill FOLDER` | 把 AI 技能写到 `FOLDER/cat-cursor-pet/SKILL.md` |
 | `--skill` | 打印 AI 提示词/技能全文 |

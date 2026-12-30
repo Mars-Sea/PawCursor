@@ -19,11 +19,14 @@ These show no pet, but do something and quit. PET is a folder or the name of
 an installed pet:
 
   --pets                         list the pets there are
-  --simulate PET SCENARIO        trace idle, sleep-cycle, rapid-click, drag, nest
-                                 or interactions
+  --simulate PET SCENARIO        trace idle, sleep-cycle, rapid-click, drag, nest,
+                                 edges or interactions
   --check PET                    say what is wrong with it
-  --preview PET OUT.png [ACTION] draw it in all its poses, its nest ('nest'), or
-                                 volume feedback ('volume'), or an action by trigger or number
+  --preview PET OUT.png [ACTION] draw it in all its poses, its nest ('nest'),
+                                 the edges of the screen ('edges'), volume feedback
+                                 ('volume'), or an action by trigger or number
+  --compare PET DESIGN.png OUT.png
+                                 draw it under the picture it was made from
   --install PET                  check it, and copy it to the pets folder
   --install-skill FOLDER         put the skill for making pets with an AI there
   --skill                        print that skill, to paste it somewhere";
@@ -70,6 +73,8 @@ fn draw(pet: &str, out: &str, only: Option<&str>) -> Result<String, String> {
     let (mut renderer, _) = Renderer::new(None).map_err(|e| e.to_string())?;
     let preview = if only == Some("nest") {
         preview::preview_nest(&mut renderer, &pet).map_err(|e| e.to_string())?
+    } else if only == Some("edges") {
+        preview::preview_edges(&mut renderer, &pet).map_err(|e| e.to_string())?
     } else if only == Some("volume") && !pet.manner.actions.iter().any(|a| a.on.name() == "volume") {
         preview::preview_volume(&mut renderer, &pet).map_err(|e| e.to_string())?
     } else {
@@ -82,6 +87,14 @@ fn draw(pet: &str, out: &str, only: Option<&str>) -> Result<String, String> {
     lines.extend(preview.warnings.into_iter().map(|w| format!("warning: {w}")));
     lines.push(format!("wrote {out}"));
     Ok(lines.join("\n"))
+}
+
+fn compare(pet: &str, design: &str, out: &str) -> Result<String, String> {
+    let (pet, design) = (open(pet)?, preview::Design::open(Path::new(design))?);
+    let (mut renderer, _) = Renderer::new(None).map_err(|e| e.to_string())?;
+    let preview = preview::preview_design(&mut renderer, &pet, &design).map_err(|e| e.to_string())?;
+    preview.sheet.save(Path::new(out)).map_err(|e| format!("cannot write to {out}: {e}"))?;
+    Ok(format!("{}\n{}\nwrote {out}", about(&pet), preview.legend.join("\n")))
 }
 
 fn install(text: &str) -> Result<String, String> {
@@ -121,12 +134,13 @@ pub fn run(args: &[&str]) -> Option<Result<String, String>> {
         }),
         ["--preview", pet, out] => draw(pet, out, None),
         ["--preview", pet, out, action] => draw(pet, out, Some(action)),
+        ["--compare", pet, design, out] => compare(pet, design, out),
         ["--install", pet] => install(pet),
         ["--install-skill", folder] => skill::install(Path::new(folder))
             .map(|to| format!("installed the skill in {}", to.display()))
             .map_err(|e| format!("cannot write to {folder}: {e}")),
         ["--skill"] => Ok(skill::text().trim_end().into()),
-        ["--simulate" | "--pets" | "--check" | "--preview" | "--install" | "--install-skill" | "--skill", ..] => {
+        ["--simulate" | "--pets" | "--check" | "--preview" | "--compare" | "--install" | "--install-skill" | "--skill", ..] => {
             Err(format!("{} takes something else after it\n\n{USAGE}", args[0]))
         }
         _ => return None,
@@ -151,10 +165,10 @@ mod tests {
     fn checks_pets() {
         assert_eq!(
             run(&["--check", "black"]),
-            Some(Ok("ok: black (黑猫): quadruped skeleton, 0 parts, 0 marks, actions: none of its own".into()))
+            Some(Ok("ok: black (黑猫): quadruped skeleton, 0 parts, 0 marks, actions: wall_move, ceiling_move, wall_idle, wall_idle, ceiling_idle, floor_idle, edge_enter".into()))
         );
         assert!(run(&["--check", "no/such/pet"]).is_some_and(|r| r.is_err()));
         let pet = Pet::built_in("black").expect("it is built in");
-        assert!(action(&pet, "shake").is_err_and(|e| e.contains("none")));
+        assert!(action(&pet, "shake").is_err_and(|e| e.contains("edge_enter")));
     }
 }

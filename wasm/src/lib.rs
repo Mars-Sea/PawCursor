@@ -2,7 +2,7 @@
 //! (`cat`, `figure`, `pet`, `pose`, `signals`, `volume`) to the browser.
 //!
 //! Uses a compact `extern "C"` ABI with zero-copy `Scene` uniform buffers
-//! (15,936 bytes each, matching `src/figure.wgsl` and WebGL2 `std140` byte-for-byte).
+//! (16,224 bytes each, matching `src/figure.wgsl` and WebGL2 `std140` byte-for-byte).
 
 use bytemuck::Zeroable;
 use cat_cursor::{

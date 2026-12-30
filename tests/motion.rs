@@ -30,7 +30,7 @@ fn reversals_keep_one_arc_and_vertical_chases_stay_in_lane() {
 }
 
 #[test]
-fn big_jumps_leave_room_for_a_dash() {
+fn big_jumps_leave_room_for_a_run() {
     let mut cat = Cat::new(Vec2::ZERO);
     let ptr = Vec2::new(620.0, 0.0);
     for i in 1..=36 {
@@ -92,7 +92,7 @@ fn independent_yarn_persists_bounces_and_interacts_without_gluing_to_paws() {
     let settled_pos = cat.yarn.unwrap().pos;
 
     // 2. Fast dragging far away from the ball must NOT yank or glue the ball to the cat's paws.
-    let mut far_drag = Input { pointer: Vec2::new(360.0, 200.0), buttons: [true, false, false], ..Default::default() };
+    let mut far_drag = Input { pointer: Vec2::new(360.0, 50.0), buttons: [true, false, false], ..Default::default() };
     cat.update(1.0 / 60.0, far_drag);
     for _ in 0..24 {
         far_drag.pointer.x += 6.0;
@@ -261,7 +261,7 @@ fn genuine_double_clicks_keep_both_contacts() {
 }
 
 #[test]
-fn fast_sweeps_and_reversals_keep_the_pointer_within_reach() {
+fn fast_sweeps_and_reversals_run_continuously_then_settle() {
     for hz in [30, 60, 120, 144] {
         let dt = 1.0 / hz as f32;
         for speed in [1200., 3600., 6000., 9600., 18000.] {
@@ -271,17 +271,22 @@ fn fast_sweeps_and_reversals_keep_the_pointer_within_reach() {
                     let mut input = Input::default();
                     input.buttons[0] = drag;
                     cat.update(dt, input);
+                    let mut peak_gap = 0.0_f32;
                     for i in 0..hz {
                         input.pointer += axis * (speed * dt * if i < hz / 2 { 1. } else { -1. });
+                        let before = cat.screen();
                         cat.update(dt, input);
                         let gap = input.pointer.distance(cat.screen());
-                        // An isolated jump can begin a dash, but a second moving sample
-                        // must pick up the chase, even at low refresh rates.
-                        if i > 0 {
-                            assert!(gap < 53., "{hz} Hz, {speed}/s, {axis}, drag={drag}, frame {i}: {gap}");
-                        }
+                        peak_gap = peak_gap.max(gap);
+                        // Even at extreme sweep speeds, never collapse the whole gap in one sample.
+                        let initial = input.pointer.distance(before);
+                        assert!(
+                            before.distance(cat.screen()) <= initial * 0.36 + 6.0,
+                            "{hz} Hz, {speed}/s, {axis}, drag={drag}, frame {i}: {gap}"
+                        );
                     }
-                    for _ in 0..(hz + 14) / 15 {
+                    assert!(peak_gap > 70.0 && peak_gap < speed * 0.5 + 40.0, "{hz} Hz {speed}/s: {peak_gap}");
+                    for _ in 0..2 * hz {
                         cat.update(dt, input);
                     }
                     assert!(cat.screen().distance(input.pointer) < 39.);
@@ -297,9 +302,16 @@ fn chasing_resumes_when_a_jump_turns_into_a_sweep() {
     cat.update(1. / 60., Input::at(Vec2::X * 900.));
     for i in 1..=12 {
         let point = Vec2::X * (900. + i as f32 * 160.);
+        let prev = cat.screen();
         cat.update(1. / 60., Input::at(point));
-        assert!(point.distance(cat.screen()) < 53.);
+        let step = cat.screen().x - prev.x;
+        assert!((20.0..160.0).contains(&step), "frame {i}: {step}");
+        assert!(point.distance(cat.screen()) > 100.);
     }
+    for _ in 0..90 {
+        cat.update(1. / 60., Input::at(Vec2::X * 2820.));
+    }
+    assert!(cat.screen().distance(Vec2::X * 2820.) < 39.);
 }
 
 #[test]
@@ -532,7 +544,11 @@ fn screen_edges_drive_species_specific_climbing_hanging_clinging_and_clamping() 
         monkey.update(dt, Input::at(Vec2::new(420.0, 5.0)));
     }
     assert_eq!(monkey.surface_edge(), SurfaceEdge::Ceiling);
-    assert!(monkey.pose.paws[0].y > 42.0 && monkey.pose.paws[1].y > 42.0, "monkey paws should grip top bar: {:?}", monkey.pose.paws);
+    assert!(
+        monkey.pose.paws[0].y > 42.0 && monkey.pose.paws[1].y > 42.0,
+        "monkey paws should grip top bar: {:?}",
+        monkey.pose.paws
+    );
     assert!(!monkey_pet.figure(&monkey).overflowed);
 
     // 3. Slime clings to right wall and stays latched indefinitely (`EdgeIdle::Stay`).
@@ -583,8 +599,8 @@ fn a_fast_drag_respects_the_pets_own_follow_distance() {
         input.pointer.x = 850.;
         cat.update(dt, input);
         let gap = input.pointer.x - cat.screen().x;
-        assert!((reach..=reach + 16.).contains(&gap), "{gap} at {reach}");
-        for _ in 0..12 {
+        assert!(gap > 780.0, "drag snapped across the screen: {gap} at {reach}");
+        for _ in 0..60 {
             cat.update(dt, input);
         }
         assert!((input.pointer.x - cat.screen().x - reach).abs() < 0.5);
@@ -628,14 +644,10 @@ fn follow_speed_scales_center_and_edge_tracking_and_busy_away_tracks_stationary_
         gap_of(60),
         gap_of(100)
     );
-    assert!(gap_of(100) < 53.0, "100% should remain snappy, gap={}", gap_of(100));
-    assert!(
-        gap_of(160) < gap_of(100) - 5.0,
-        "160% ({}) should stay tighter than 100% ({})",
-        gap_of(160),
-        gap_of(100)
-    );
-
+    assert!((150.0..190.0).contains(&gap_of(100)), "standard pursuit gap={}", gap_of(100));
+    for pair in [60, 80, 100, 130, 160].windows(2) {
+        assert!(gap_of(pair[0]) > gap_of(pair[1]) + 10.0, "presets {pair:?} should feel distinct");
+    }
     // After pointer stops, 60% keeps walking smoothly (never freezes/sits mid-way) and arrives cleanly.
     let slow = &mut presets[0].1;
     let mut prev = slow.screen();
@@ -695,4 +707,84 @@ fn follow_speed_scales_center_and_edge_tracking_and_busy_away_tracks_stationary_
     assert!(!cat.is_busy_away());
     cat.update(dt, Input { pointer: Vec2::new(300.0, 300.0), shake: Some(Shake::Hard), ..Default::default() });
     assert!(cat.is_busy_away(), "hard shake fall animation must report is_busy_away()");
+}
+
+#[test]
+fn standard_pursuit_has_the_same_lag_on_the_ground_at_edges_and_after_a_shake() {
+    use cat_cursor::cat::{ScreenBounds, SurfaceEdge};
+    use cat_cursor::signals::Shake;
+    let bounds = ScreenBounds::all_edges(Vec2::ZERO, Vec2::splat(6000.0));
+    for (start, axis, edge, offset, shake) in [
+        (Vec2::splat(500.), Vec2::X, SurfaceEdge::Ground, 36., false),
+        (Vec2::splat(500.), Vec2::X, SurfaceEdge::Ground, 36., true),
+        (Vec2::new(500., 4.), Vec2::X, SurfaceEdge::Ceiling, 32., false),
+        (Vec2::new(4., 500.), Vec2::Y, SurfaceEdge::LeftWall, 26., false),
+        (Vec2::new(5996., 500.), Vec2::Y, SurfaceEdge::RightWall, 26., false),
+        (Vec2::new(500., 5996.), Vec2::X, SurfaceEdge::Ground, 36., false),
+    ] {
+        let mut cat = Cat::new(start);
+        cat.set_screen_bounds(bounds);
+        let dt = 1.0 / 60.0;
+        for _ in 0..30 {
+            cat.update(dt, Input::at(start));
+        }
+        if shake {
+            cat.update(dt, Input { shake: Some(Shake::Gentle), ..Input::at(start) });
+            for _ in 0..150 {
+                cat.update(dt, Input::at(start));
+            }
+            assert!(cat.is_busy_away());
+        }
+        for i in 1..=180 {
+            let p = start + axis * (15.0 * i as f32);
+            cat.update(dt, Input::at(p));
+            if i >= 120 {
+                assert_eq!(cat.surface_edge(), edge);
+                let lag = (p - cat.screen()).dot(axis) - offset;
+                assert!((lag - 70.7).abs() < 2.0, "{edge:?} shake={shake} lag={lag}");
+            }
+        }
+    }
+}
+
+#[test]
+fn follow_percent_is_continuous_through_standard_at_different_refresh_rates() {
+    for hz in [60, 120, 144] {
+        let mut last = f32::INFINITY;
+        for percent in [99, 100, 101] {
+            let mut cat = Cat::new(Vec2::ZERO);
+            cat.set_follow_speed(percent);
+            for i in 1..=hz {
+                cat.update(1.0 / hz as f32, Input::at(Vec2::X * (900.0 * i as f32 / hz as f32)));
+            }
+            let gap = 900.0 - cat.screen().x;
+            assert!((102.0..116.0).contains(&gap) && gap < last, "{percent}% at {hz} Hz: {gap}");
+            last = gap;
+        }
+    }
+}
+
+#[test]
+fn running_past_yarn_can_nudge_it_only_after_contact() {
+    let start = Vec2::new(200., 200.);
+    let mut cat = Cat::new(start);
+    cat.set_bounds(Vec2::ZERO, Vec2::new(500., 400.));
+    cat.yarn_enabled = true;
+    let dt = 1.0 / 60.0;
+    for _ in 0..90 {
+        cat.update(dt, Input::at(start));
+    }
+    let ball = cat.yarn.unwrap().pos;
+    let mut touched = false;
+    for i in 0..24 {
+        let p = Vec2::new(360. + i as f32 * 6., 200.);
+        cat.update(dt, Input { buttons: [true, false, false], ..Input::at(p) });
+        let yarn = cat.yarn.unwrap();
+        assert!(!yarn.held);
+        touched |= cat.screen().distance(ball) < 22.;
+        if !touched {
+            assert!(ball.distance(yarn.pos) < 2.);
+        }
+    }
+    assert!(touched && ball.distance(cat.yarn.unwrap().pos) > 40.);
 }
